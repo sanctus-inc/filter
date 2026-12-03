@@ -12,6 +12,9 @@
 //!
 //! Unix socket files may be connected only where the policy lists them (`unix`).
 
+pub mod broker;
+pub mod wire;
+
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io;

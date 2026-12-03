@@ -1,0 +1,252 @@
+//! The broker end to end, against the user's real systemd manager: a command started
+//! through `systemd-run` from inside the policy runs inside the policy too, its output
+//! reaches the caller, refused requests are refused, and the real systemd tools are out of
+//! reach without the broker. Skipped when there is no user manager.
+
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::time::{Duration, Instant};
+
+struct Setup {
+    dir: PathBuf,
+    broker: Child,
+    policy: PathBuf,
+    shims: PathBuf,
+    sock: PathBuf,
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = self.broker.kill();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn user_manager() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-system-running"])
+        .output()
+        .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+}
+
+fn setup(name: &str) -> Setup {
+    let dir = std::env::temp_dir().join(format!("filter-broker-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("shims")).unwrap();
+    std::fs::write(dir.join("secret"), "hush").unwrap();
+    std::fs::write(dir.join("other"), "fine").unwrap();
+    let sock = dir.join("broker.sock");
+    let policy = dir.join("policy.toml");
+    std::fs::write(
+        &policy,
+        format!(
+            "deny_read = [{:?}]\nunix = [{:?}]\n",
+            dir.join("secret").display().to_string(),
+            sock.display().to_string()
+        ),
+    )
+    .unwrap();
+    let client = env!("CARGO_BIN_EXE_filter-client");
+    symlink(client, dir.join("shims/systemd-run")).unwrap();
+    symlink(client, dir.join("shims/systemctl")).unwrap();
+    let broker = Command::new(env!("CARGO_BIN_EXE_filter-broker"))
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+        ])
+        .args([
+            "--filter",
+            env!("CARGO_BIN_EXE_filter"),
+            "--prefix",
+            "filter-test-",
+        ])
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while !sock.exists() && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let shims = dir.join("shims");
+    Setup {
+        dir,
+        broker,
+        policy,
+        shims,
+        sock,
+    }
+}
+
+/// A bash under the policy, with the shims first on PATH.
+fn inside(s: &Setup, script: &str) -> Output {
+    let path = format!("{}:{}", s.shims.display(), std::env::var("PATH").unwrap());
+    Command::new(env!("CARGO_BIN_EXE_filter"))
+        .args([
+            "--policy",
+            s.policy.to_str().unwrap(),
+            "--",
+            "bash",
+            "-c",
+            script,
+        ])
+        .env("PATH", path)
+        .env("FILTER_BROKER", &s.sock)
+        .output()
+        .unwrap()
+}
+
+fn q(p: &Path) -> String {
+    format!("'{}'", p.display())
+}
+
+#[test]
+fn a_command_started_through_systemd_stays_inside_the_policy() {
+    if !user_manager() {
+        eprintln!("skipped: no user systemd manager");
+        return;
+    }
+    let s = setup("scope");
+    let run = "systemd-run --user --scope -q";
+    let ok = inside(&s, &format!("{run} cat {}", q(&s.dir.join("other"))));
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout),
+        "fine",
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let denied = inside(&s, &format!("{run} cat {}", q(&s.dir.join("secret"))));
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("Permission denied"));
+    // Control: the same scope started outside the policy reads the secret.
+    let plain = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "-q",
+            "cat",
+            s.dir.join("secret").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&plain.stdout), "hush");
+}
+
+#[test]
+fn the_real_systemd_tools_are_out_of_reach_inside_the_policy() {
+    if !user_manager() {
+        return;
+    }
+    let s = setup("direct");
+    let out = inside(&s, "/usr/bin/systemd-run --user --scope -q true");
+    assert!(
+        !out.status.success(),
+        "the user manager's sockets are not listed"
+    );
+}
+
+#[test]
+fn refused_requests_are_refused_with_a_reason() {
+    if !user_manager() {
+        return;
+    }
+    let s = setup("refuse");
+    for script in [
+        "systemd-run --user -p ExecStartPre=/bin/true true",
+        "systemd-run --user --setenv=LD_PRELOAD=/x.so true",
+        "systemctl --user enable anything.service",
+        "systemctl --user stop system-daemon.service",
+    ] {
+        let out = inside(&s, script);
+        assert!(!out.status.success(), "{script}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("refused by the Filter broker"),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn a_scope_whose_caller_is_killed_is_killed_too() {
+    if !user_manager() {
+        return;
+    }
+    let s = setup("hangup");
+    let unit = format!("filter-test-hangup-{}", std::process::id());
+    let path = format!("{}:{}", s.shims.display(), std::env::var("PATH").unwrap());
+    let mut client = Command::new(s.shims.join("systemd-run"))
+        .args([
+            "--user",
+            "--scope",
+            "-q",
+            &format!("--unit={unit}"),
+            "sleep",
+            "60",
+        ])
+        .env("PATH", path)
+        .env("FILTER_BROKER", &s.sock)
+        .spawn()
+        .unwrap();
+    let active = |u: &str| {
+        Command::new("systemctl")
+            .args(["--user", "is-active", &format!("{u}.scope")])
+            .output()
+            .unwrap()
+    };
+    let t = Instant::now();
+    while !active(&unit).status.success() && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(active(&unit).status.success(), "the scope started");
+    client.kill().unwrap();
+    let _ = client.wait();
+    let t = Instant::now();
+    while active(&unit).status.success() && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !active(&unit).status.success(),
+        "the scope was killed with its caller"
+    );
+}
+
+#[test]
+fn loader_variables_do_not_reach_a_scope() {
+    if !user_manager() {
+        return;
+    }
+    let s = setup("env");
+    let out = inside(
+        &s,
+        "LOCALDOMAIN=x KEPT=y systemd-run --user --scope -q sh -c 'echo \"[$LOCALDOMAIN][$KEPT]\"'",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "[][y]",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn a_unit_the_broker_started_can_be_stopped_through_it() {
+    if !user_manager() {
+        return;
+    }
+    let s = setup("own");
+    let unit = format!("own-{}", std::process::id());
+    let out = inside(
+        &s,
+        &format!(
+            "systemd-run --user --scope -q --unit={unit} sleep 60 & sleep 1; \
+         systemctl --user kill --signal=SIGKILL {unit}.scope; echo rc=$?; wait"
+        ),
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("rc=0"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

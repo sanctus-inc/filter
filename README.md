@@ -36,14 +36,33 @@ consequences:
 - The names inside a denied directory can be listed; the files cannot be read.
 - A path created after launch next to a protected path is refused until the next launch.
 
+## Work done on request: the broker
+
+A restricted process can still ask an unrestricted one to run something: the user's
+systemd manager (`systemd-run --user`), D-Bus activation, a container daemon. Leave those
+sockets out of `unix`. For systemd, which test runners and job queues need, run
+`filter-broker` outside the policy and install `filter-client` as `systemd-run` and
+`systemctl` in a directory ahead of the real ones on the restricted `PATH`:
+
+    filter-broker --socket $XDG_RUNTIME_DIR/filter-broker.sock \
+        --policy policy.toml --filter /path/to/filter [--prefix NAME]...
+
+The client forwards its arguments, working directory, environment and standard streams.
+The broker accepts `systemd-run --user` with the options common callers use and unit
+properties that only limit resources (`MemoryMax`, `RuntimeMaxSec` and the like), drops
+variables the dynamic loader acts on (`LD_*`, `GLIBC_TUNABLES`, ...), and runs the command
+as `filter --policy POLICY -- COMMAND`, so anything started through systemd stays
+restricted. `systemctl --user` read verbs pass; `stop`, `kill` and `reset-failed` only for
+units the broker started or whose names begin with a `--prefix`. A scope whose caller
+disconnects before it ends is killed. Peers of another user are ignored. List the
+broker's socket in the policy's `unix`.
+
 ## What it does not cover
 
-Work a restricted process asks an unrestricted one to do: `systemd-run --user`, D-Bus
-activation, a job server listening on a socket. Leave such sockets out of `unix`, or
-put a broker in front of them that performs only the permitted operation. Code the
-agent writes that a person later runs outside the policy is also outside its reach.
+Code the agent writes that a person later runs outside the policy.
 
 ## Tests
 
-`cargo test`. The tests in `tests/launch.rs` run commands through the built binary and
-check each refusal against the same command succeeding without the policy.
+`cargo test`. `tests/launch.rs` runs commands through the built binary and checks each
+refusal against the same command succeeding without the policy; `tests/broker.rs` does the
+same through the broker and the user's real systemd manager (skipped without one).

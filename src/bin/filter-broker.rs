@@ -1,0 +1,210 @@
+//! `filter-broker --socket PATH --policy FILE --filter PATH [--prefix NAME]...`: run outside
+//! the policy, as the same user, and start what restricted processes ask of systemd, with
+//! every command wrapped in Filter (src/broker.rs decides what is accepted). Refuses any
+//! peer that is not the same user. Units it starts are remembered in
+//! `$XDG_STATE_HOME/filter/started` so they can be stopped later.
+//!
+//! A scope runs while the client waits; if the client disconnects first (its caller's
+//! timeout killed it), the broker kills the scope, as killing the real `systemd-run
+//! --scope` would have killed the command.
+
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio, exit};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use filter::broker::{check_ctl, check_run, loader_var, wrapped};
+use filter::wire::{Reply, receive, reply};
+
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+
+struct Config {
+    policy: String,
+    filter: String,
+    prefixes: Vec<String>,
+    state: PathBuf,
+    started: Mutex<BTreeSet<String>>,
+    count: AtomicU64,
+}
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("filter-broker: {msg}");
+    exit(1)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mut socket, mut policy, mut filter, mut prefixes) = (None, None, None, Vec::new());
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let v = it
+            .next()
+            .unwrap_or_else(|| fail(format!("{a} needs a value")));
+        match a.as_str() {
+            "--socket" => socket = Some(v),
+            "--policy" => policy = Some(v),
+            "--filter" => filter = Some(v),
+            "--prefix" => prefixes.push(v),
+            _ => fail(format!("unknown option {a}")),
+        }
+    }
+    let usage = "usage: filter-broker --socket PATH --policy FILE --filter PATH [--prefix NAME]...";
+    let (socket, policy, filter) = match (socket, policy, filter) {
+        (Some(s), Some(p), Some(f)) => (s, p, f),
+        _ => fail(usage),
+    };
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+        });
+    let state = state_home.join("filter/started");
+    let _ = std::fs::create_dir_all(state.parent().unwrap());
+    let started = std::fs::read_to_string(&state)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    let cfg = Arc::new(Config {
+        policy,
+        filter,
+        prefixes,
+        state,
+        started: Mutex::new(started),
+        count: AtomicU64::new(0),
+    });
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap_or_else(|e| fail(format!("{socket}: {e}")));
+    let me = unsafe { libc::getuid() };
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else { continue };
+        if peer_uid(&conn) != Some(me) {
+            continue;
+        }
+        let cfg = cfg.clone();
+        std::thread::spawn(move || serve(conn, &cfg));
+    }
+}
+
+fn peer_uid(s: &UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut _,
+            &mut len,
+        )
+    };
+    (r == 0).then_some(cred.uid)
+}
+
+fn serve(conn: UnixStream, cfg: &Config) {
+    let Ok((req, [stdin, stdout, stderr])) = receive(&conn) else {
+        return;
+    };
+    let env: Vec<(String, String)> = req
+        .env
+        .into_iter()
+        .filter(|(k, _)| !loader_var(k))
+        .collect();
+    let refused = |why: String| {
+        let _ = reply(
+            &conn,
+            &Reply {
+                code: None,
+                refused: Some(why),
+            },
+        );
+    };
+    let (program, argv, unit) = match req.tool.as_str() {
+        "systemd-run" => {
+            let fresh = format!(
+                "filter-{}-{}",
+                std::process::id(),
+                cfg.count.fetch_add(1, Ordering::Relaxed)
+            );
+            match check_run(&req.argv, &fresh) {
+                Ok(run) => {
+                    let unit = run.unit.clone();
+                    remember(cfg, &unit);
+                    (
+                        SYSTEMD_RUN,
+                        wrapped(&run, &cfg.filter, &cfg.policy),
+                        run.scope.then_some(unit),
+                    )
+                }
+                Err(why) => return refused(why),
+            }
+        }
+        "systemctl" => {
+            let started = cfg.started.lock().unwrap().clone();
+            if let Err(why) = check_ctl(&req.argv, &started, &cfg.prefixes) {
+                return refused(why);
+            }
+            (SYSTEMCTL, req.argv, None)
+        }
+        other => return refused(format!("unknown tool {other}")),
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(&argv)
+        .current_dir(&req.cwd)
+        .env_clear()
+        .envs(env.iter().cloned());
+    for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v); // the broker's, so the real tools find the user manager
+        }
+    }
+    cmd.stdin(Stdio::from(stdin))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return refused(format!("{program}: {e}")),
+    };
+    if let Some(unit) = unit {
+        // Watch the connection: the client sends nothing more, so a read returns only when
+        // it disconnects.
+        let watch = conn.try_clone().ok();
+        let pid = child.id();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            if let Some(mut w) = watch {
+                let _ = w.read(&mut buf);
+            }
+            if unsafe { libc::kill(pid as i32, 0) } == 0 {
+                let _ = Command::new(SYSTEMCTL)
+                    .args(["--user", "kill", "--signal=SIGKILL", &unit])
+                    .status();
+            }
+        });
+    }
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    let _ = reply(
+        &conn,
+        &Reply {
+            code: Some(code),
+            refused: None,
+        },
+    );
+}
+
+fn remember(cfg: &Config, unit: &str) {
+    let mut started = cfg.started.lock().unwrap();
+    if started.insert(unit.to_string())
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&cfg.state)
+    {
+        let _ = writeln!(f, "{unit}");
+    }
+}
