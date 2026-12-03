@@ -135,7 +135,13 @@ pub fn check_run(argv: &[String], fresh: &str) -> Result<Run, String> {
             }
             _ => {}
         }
-        options.push(format!("{k}={v}"));
+        // A short option takes its value as the next argument: systemd-run reads
+        // "-p=MemoryMax=4G" as the assignment "=MemoryMax=4G" and refuses it.
+        if k.starts_with("--") {
+            options.push(format!("{k}={v}"));
+        } else {
+            options.extend([k, v]);
+        }
     }
     if !user {
         return Err("only --user units are accepted".into());
@@ -292,7 +298,9 @@ mod tests {
             &w[at..],
             &s(&["--", "/f", "--policy", "/p.toml", "--", "sh", "-c", "x"])
         );
-        assert!(w.contains(&"-p=MemoryMax=4G".to_string()));
+        let p = w.iter().position(|a| a == "-p").unwrap();
+        assert_eq!(w[p + 1], "MemoryMax=4G");
+        assert!(!w.iter().any(|a| a.starts_with("-p=")));
     }
 
     #[test]

@@ -250,3 +250,22 @@ fn a_unit_the_broker_started_can_be_stopped_through_it() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn resource_limits_reach_systemd_as_it_reads_them() {
+    if !user_manager() {
+        return;
+    }
+    let s = setup("limits");
+    let out = inside(
+        &s,
+        "systemd-run --user --scope -q -p MemoryMax=1G -p MemorySwapMax=0 --property=RuntimeMaxSec=60 \
+         sh -c 'cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max'",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "1073741824",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
