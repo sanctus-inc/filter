@@ -17,10 +17,11 @@ deny_write = [
   "~/.local/lib/filter",  # where filter, filter-broker and filter-client are installed
 ]
 
-# The only Unix socket files that may be connected to. Everything else, including the
-# user's systemd manager and D-Bus session bus, is refused.
+# Folders holding the only Unix sockets that may be connected to. Everything else,
+# including the user's systemd manager and D-Bus session bus, is refused. Name folders,
+# not socket files: a restarted service makes a new socket file.
 unix = [
-  "/run/user/1000/filter-broker.sock",
+  "/run/user/1000/filter-broker",
 ]
 
 # Refuse abstract Unix sockets (X11, some D-Bus brokers) and signals to processes outside

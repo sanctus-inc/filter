@@ -203,3 +203,41 @@ fn a_policy_this_kernel_cannot_enforce_is_refused_without_best_effort() {
     let out = filtered(&s.file("policy.toml", ""), "true");
     assert_eq!(out.status.code(), Some(126));
 }
+
+#[test]
+fn a_socket_folder_covers_a_socket_made_after_launch() {
+    if filter::abi() < filter::ABI_FULL {
+        eprintln!("skipped: this kernel cannot restrict Unix socket connections");
+        return;
+    }
+    let s = Scratch::new("sockdir");
+    let dir = s.0.join("svc");
+    std::fs::create_dir(&dir).unwrap();
+    let sock = dir.join("svc.sock");
+    let connect = format!(
+        "sleep 0.5; python3 -I -c 'import socket; c=socket.socket(socket.AF_UNIX); c.connect(\"{}\")'",
+        sock.display()
+    );
+    for (listed, expect) in [(&dir, true), (&sock, false)] {
+        let pol = policy(&s, &format!("unix = [{:?}]", listed.display().to_string()));
+        let _ = std::fs::remove_file(&sock);
+        let _old = UnixListener::bind(&sock).unwrap(); // the socket at launch
+        let child = Command::new(env!("CARGO_BIN_EXE_filter"))
+            .args([
+                "--policy",
+                pol.to_str().unwrap(),
+                "--",
+                "bash",
+                "-c",
+                &connect,
+            ])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::remove_file(&sock).unwrap(); // the service restarts: a new socket file
+        let _new = UnixListener::bind(&sock).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.success(), expect, "listing {}", listed.display());
+    }
+}

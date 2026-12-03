@@ -31,7 +31,7 @@ See [examples/policy.toml](examples/policy.toml). In short:
 ```toml
 deny_read  = ["~/.ssh", "~/.aws"]           # no read, write, list or connect
 deny_write = ["~/.bashrc", "~/.profile"]    # read and execute only
-unix       = ["/run/user/1000/filter-broker.sock"]  # the only Unix sockets that may be connected
+unix       = ["/run/user/1000/filter-broker"]  # folders holding the only Unix sockets that may be connected
 scope_abstract_unix = true                  # refuse abstract sockets outside the domain
 scope_signals = true                        # refuse signals to processes outside it
 best_effort = false                         # refuse to run where the kernel cannot enforce all of it
@@ -76,6 +76,10 @@ Consequences:
   `$XDG_RUNTIME_DIR`: the directory becomes unwritable for the session. Sockets there
   need no entry, since only the `unix` list can open a socket.
 - The names inside a denied directory can be listed; the files cannot be read.
+- List socket folders in `unix`, not socket files: a service makes a new socket file each
+  time it starts, and a rule on the old file does not cover it. Create the folder before
+  launching Filter and do not remove it when the service stops (systemd's
+  `RuntimeDirectory=` removes it unless `RuntimeDirectoryPreserve=yes`).
 - Rules attach to the files that exist at launch. A file created next to a protected path
   after launch, or one replaced by a new file (a reinstall), is refused until the next
   launch. A running session therefore loses access to tools that are reinstalled under it.
@@ -89,7 +93,7 @@ sockets out of `unix`. For systemd, which test runners and job queues need, run
 `systemd-run` and `systemctl` in a directory ahead of the real ones on the restricted
 `PATH`:
 
-    filter-broker --socket $XDG_RUNTIME_DIR/filter-broker.sock \
+    filter-broker --socket $XDG_RUNTIME_DIR/filter-broker/broker.sock \
         --policy policy.toml --filter /path/to/filter [--prefix NAME]...
     ln -s ~/.local/lib/filter/filter-client ~/.local/lib/filter/shims/systemd-run
     ln -s ~/.local/lib/filter/filter-client ~/.local/lib/filter/shims/systemctl

@@ -77,6 +77,11 @@ fn main() {
         started: Mutex::new(started),
         count: AtomicU64::new(0),
     });
+    // The socket's folder is kept: a policy names the folder, which outlives the socket a
+    // restarted broker makes (a rule on the socket file would not cover the new one).
+    if let Some(dir) = std::path::Path::new(&socket).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).unwrap_or_else(|e| fail(format!("{socket}: {e}")));
     let me = unsafe { libc::getuid() };
