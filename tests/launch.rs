@@ -28,8 +28,16 @@ impl Drop for Scratch {
     }
 }
 
+/// On a kernel older than ABI_FULL the policies run with best_effort, so the path tests
+/// still run; the socket test is skipped there, since such a kernel cannot restrict it.
 fn policy(s: &Scratch, toml: &str) -> PathBuf {
-    s.file("policy.toml", toml)
+    let old = filter::abi() < filter::ABI_FULL;
+    let text = if old {
+        format!("best_effort = true\n{toml}")
+    } else {
+        toml.to_string()
+    };
+    s.file("policy.toml", &text)
 }
 
 fn filtered(policy: &Path, script: &str) -> Output {
@@ -109,6 +117,10 @@ fn a_write_denied_file_can_be_read_but_not_changed_replaced_or_removed() {
 
 #[test]
 fn a_unix_socket_is_connectable_only_when_listed() {
+    if filter::abi() < filter::ABI_FULL {
+        eprintln!("skipped: this kernel cannot restrict Unix socket connections");
+        return;
+    }
     let s = Scratch::new("sock");
     let sock = s.0.join("svc.sock");
     let _listener = UnixListener::bind(&sock).unwrap();
@@ -177,4 +189,17 @@ fn a_denied_path_named_through_a_symbolic_link_denies_the_real_file() {
             .status
             .success()
     );
+}
+
+#[test]
+fn a_policy_this_kernel_cannot_enforce_is_refused_without_best_effort() {
+    let s = Scratch::new("abi");
+    if filter::abi() >= filter::ABI_FULL {
+        // Every part is enforceable here; the refusal itself is checked in unit tests.
+        let out = filtered(&s.file("policy.toml", "best_effort = false"), "true");
+        assert!(out.status.success());
+        return;
+    }
+    let out = filtered(&s.file("policy.toml", ""), "true");
+    assert_eq!(out.status.code(), Some(126));
 }

@@ -23,7 +23,10 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-pub const ABI_REQUIRED: i32 = 10; // RESOLVE_UNIX (bit 16) and the UDP rights
+/// The Landlock ABI that enforces every part of a policy: RESOLVE_UNIX (bit 16), which
+/// restricts connecting to Unix socket files, arrived in ABI 10 (measured on the kernels
+/// this was built on). On older kernels see `unenforced` and `best_effort`.
+pub const ABI_FULL: i32 = 10;
 
 pub const EXECUTE: u64 = 1 << 0;
 pub const WRITE_FILE: u64 = 1 << 1;
@@ -59,6 +62,48 @@ pub struct Policy {
     pub scope_abstract_unix: bool,
     #[serde(default = "yes")]
     pub scope_signals: bool,
+    /// On a kernel too old to enforce part of the policy, apply the rest and say what is
+    /// not enforced, instead of refusing to run.
+    #[serde(default)]
+    pub best_effort: bool,
+}
+
+/// The filesystem rights a kernel of Landlock ABI `abi` can restrict.
+pub fn fs_rights(abi: i32) -> u64 {
+    let top = match abi {
+        i32::MIN..=0 => return 0,
+        1 => 13,     // EXECUTE .. MAKE_SYM
+        2 => 14,     // + REFER
+        3 | 4 => 15, // + TRUNCATE
+        5..=9 => 16, // + IOCTL_DEV
+        _ => 17,     // + RESOLVE_UNIX
+    };
+    (1 << top) - 1
+}
+
+/// What `policy` asks for that a kernel of ABI `abi` cannot enforce.
+pub fn unenforced(abi: i32, policy: &Policy) -> Vec<String> {
+    let mut v = Vec::new();
+    if abi < 1 {
+        v.push("Landlock is not available".to_string());
+        return v;
+    }
+    if abi < 3 && !(policy.deny_read.is_empty() && policy.deny_write.is_empty()) {
+        v.push(format!(
+            "truncating protected files (needs ABI 3, kernel has {abi})"
+        ));
+    }
+    if abi < 6 && (policy.scope_abstract_unix || policy.scope_signals) {
+        v.push(format!(
+            "abstract sockets and signals outside the domain (needs ABI 6, kernel has {abi})"
+        ));
+    }
+    if abi < ABI_FULL {
+        v.push(format!(
+            "connecting to Unix socket files (needs ABI {ABI_FULL}, kernel has {abi})"
+        ));
+    }
+    v
 }
 
 fn yes() -> bool {
@@ -223,15 +268,39 @@ pub fn abi() -> i32 {
     unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1u32) as i32 }
 }
 
+/// Whether to run on a kernel of ABI `abi`: the parts not enforced (to report), or why not.
+pub fn admit(abi: i32, policy: &Policy) -> Result<Vec<String>, String> {
+    let missing = unenforced(abi, policy);
+    if abi < 1 || (!missing.is_empty() && !policy.best_effort) {
+        let hint = if abi < 1 {
+            ""
+        } else {
+            " (set best_effort = true to run without them)"
+        };
+        return Err(format!(
+            "this kernel cannot enforce: {}{hint}",
+            missing.join("; ")
+        ));
+    }
+    Ok(missing)
+}
+
+/// A rule's rights limited to those the ruleset handles: the kernel refuses a rule that
+/// grants a right its ruleset does not handle.
+pub fn rule_access(access: u64, abi: i32) -> u64 {
+    access & fs_rights(abi)
+}
+
 /// Restrict this process, and everything it starts, to `rules`.
 pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
     let found = abi();
-    if found < ABI_REQUIRED {
-        return Err(io::Error::other(format!(
-            "Landlock ABI {found} is below the required {ABI_REQUIRED}"
-        )));
+    for m in admit(found, policy).map_err(io::Error::other)? {
+        eprintln!("filter: not enforced on this kernel: {m}");
     }
-    let scoped = if policy.scope_abstract_unix {
+    let handled = fs_rights(found);
+    let scoped = if found < 6 {
+        0
+    } else if policy.scope_abstract_unix {
         SCOPE_ABSTRACT_UNIX
     } else {
         0
@@ -241,7 +310,7 @@ pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
         0
     };
     let attr = RulesetAttr {
-        handled_access_fs: FS_ALL,
+        handled_access_fs: handled,
         handled_access_net: 0,
         scoped,
     };
@@ -268,7 +337,7 @@ pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
             continue; // gone since it was listed: nothing to grant
         }
         let beneath = PathBeneath {
-            allowed_access: r.access,
+            allowed_access: rule_access(r.access, found),
             parent_fd: pfd,
         };
         let added = unsafe {
@@ -404,5 +473,65 @@ mod tests {
             PathBuf::from("/nonexistent-home/.ssh")
         );
         assert_eq!(normalize("/a/b/../c", home), PathBuf::from("/a/c"));
+    }
+
+    #[test]
+    fn each_abi_restricts_the_rights_it_knows() {
+        assert_eq!(fs_rights(0), 0);
+        assert_eq!(fs_rights(1), (1 << 13) - 1);
+        assert_eq!(fs_rights(2) & (1 << 13), 1 << 13);
+        assert_eq!(fs_rights(3) & TRUNCATE, TRUNCATE);
+        assert_eq!(fs_rights(4) & IOCTL_DEV, 0);
+        assert_eq!(fs_rights(5) & IOCTL_DEV, IOCTL_DEV);
+        assert_eq!(fs_rights(9) & RESOLVE_UNIX, 0);
+        assert_eq!(fs_rights(10), FS_ALL);
+        assert_eq!(fs_rights(11), FS_ALL);
+    }
+
+    #[test]
+    fn an_older_kernel_names_what_it_cannot_enforce() {
+        let p = Policy {
+            scope_signals: true,
+            deny_read: vec!["/x".into()],
+            ..Default::default()
+        };
+        assert!(unenforced(ABI_FULL, &p).is_empty());
+        let nine = unenforced(9, &p);
+        assert_eq!(nine.len(), 1);
+        assert!(nine[0].contains("Unix socket"));
+        assert_eq!(unenforced(5, &p).len(), 2);
+        assert_eq!(unenforced(2, &p).len(), 3);
+        let none = Policy::default();
+        assert_eq!(
+            unenforced(5, &none).len(),
+            1,
+            "no scopes asked, no protected files"
+        );
+    }
+
+    #[test]
+    fn a_kernel_short_of_the_policy_is_refused_unless_best_effort() {
+        let strict = Policy {
+            scope_signals: true,
+            ..Default::default()
+        };
+        assert!(admit(ABI_FULL, &strict).unwrap().is_empty());
+        assert!(admit(9, &strict).unwrap_err().contains("Unix socket"));
+        let lenient = Policy {
+            best_effort: true,
+            ..strict
+        };
+        assert_eq!(admit(9, &lenient).unwrap().len(), 1);
+        assert!(
+            admit(0, &lenient).is_err(),
+            "no Landlock at all is refused even so"
+        );
+    }
+
+    #[test]
+    fn a_rule_grants_only_what_the_kernel_handles() {
+        assert_eq!(rule_access(FULL, 1), (1 << 13) - 1);
+        assert_eq!(rule_access(READ_ONLY | RESOLVE_UNIX, 9), READ_ONLY);
+        assert_eq!(rule_access(FULL, ABI_FULL), FULL);
     }
 }

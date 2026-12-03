@@ -1,51 +1,98 @@
 # Filter
 
 Filter starts a program, typically a coding agent, inside a Landlock domain built from a
-deny list, so every command the agent runs is restricted by the kernel while the
+deny list, so every command the agent runs is restricted by the Linux kernel while the
 operator's own shells, under the same Linux user, are not. The restriction covers every
-process the program starts, at any depth, and cannot be removed from inside.
+process the program starts, at any depth, and cannot be removed from inside. It needs no
+root, no container and no second user account.
 
     filter --policy policy.toml -- PROGRAM [ARGS...]
 
+## Why
+
+A coding agent's shell commands usually run as the operator, so they can read the
+operator's SSH keys, cloud credentials and browser cookies, and change the files that run
+in the operator's own sessions. Permission prompts and command allow-lists inspect the
+text of a command, which a script the agent writes can bypass. Landlock is enforced by
+the kernel on the process tree instead, whatever runs in it.
+
+## Install
+
+    cargo build --release
+    install -D -t ~/.local/lib/filter target/release/filter target/release/filter-broker target/release/filter-client
+
+Requires Linux with Landlock. Every part of a policy is enforced from Landlock ABI 10;
+older kernels enforce less (see "Kernel support").
+
 ## Policy
 
+See [examples/policy.toml](examples/policy.toml). In short:
+
 ```toml
-deny_read  = ["~/.ssh", "/run/user/1000/gnupg"]  # no read, write, list or connect
-deny_write = ["~/.bashrc", "~/.profile"]          # read and execute only
-unix       = ["/run/user/1000/bus"]               # the only Unix sockets that may be connected
-scope_abstract_unix = true                        # refuse abstract sockets outside the domain
-scope_signals = true                              # refuse signals to processes outside it
+deny_read  = ["~/.ssh", "~/.aws"]           # no read, write, list or connect
+deny_write = ["~/.bashrc", "~/.profile"]    # read and execute only
+unix       = ["/run/user/1000/filter-broker.sock"]  # the only Unix sockets that may be connected
+scope_abstract_unix = true                  # refuse abstract sockets outside the domain
+scope_signals = true                        # refuse signals to processes outside it
+best_effort = false                         # refuse to run where the kernel cannot enforce all of it
 ```
 
 Unknown keys are refused. The launcher's own executable and the policy file are always
-write-denied. Any failure, including a kernel whose Landlock ABI is below 10, refuses to
-run the program and exits 126.
+write-denied, so nothing inside can change what the next launch applies. Any failure
+refuses to run the program and exits 126.
+
+## Using it with Claude Code
+
+Write a wrapper that the editor extension starts Claude through, and name it in the
+extension's `claudeCode.claudeProcessWrapper` setting. The extension runs it with Claude's
+path and arguments:
+
+```bash
+#!/usr/bin/env bash
+export PATH="$HOME/.local/lib/filter/shims:$PATH"   # the broker's client, see below
+export CLAUDE_CONFIG_DIR="$HOME/.claude"            # see "How a deny list becomes rules"
+exec "$HOME/.local/lib/filter/filter" --policy "$HOME/.config/filter/policy.toml" -- "$@"
+```
+
+From a terminal, run the same wrapper with `claude` as its argument. Protect the
+wrapper, the policy and the editor's settings file with `deny_write`, or the agent could
+change how its next session is started. A check that a session really is restricted: put
+a file in `deny_read` and have the agent try to read it.
 
 ## How a deny list becomes Landlock rules
 
 Landlock rules only grant, and a right granted on a directory applies to everything
 beneath it. Filter walks from `/` toward each protected path, grants each sibling on the
 way at full rights, grants the protected path nothing (`deny_read`) or read and execute
-(`deny_write`), and grants each directory on the way only the right to list it. Three
-consequences:
+(`deny_write`), and grants each directory on the way only the right to list it.
+Consequences:
 
 - A directory that contains a protected path can be listed but not written: no file can
   be created, renamed or removed directly in it, since that would let a process replace
   the protected file. Protecting `~/.bashrc` therefore makes the home directory itself
-  read-only, while its subdirectories stay writable.
+  read-only, while its subdirectories stay writable. Claude Code saves `~/.claude.json`
+  through a new file in the home directory, so set `CLAUDE_CONFIG_DIR` to move it.
+- Do not protect anything inside a directory whose files come and go, such as
+  `$XDG_RUNTIME_DIR`: the directory becomes unwritable for the session. Sockets there
+  need no entry, since only the `unix` list can open a socket.
 - The names inside a denied directory can be listed; the files cannot be read.
-- A path created after launch next to a protected path is refused until the next launch.
+- Rules attach to the files that exist at launch. A file created next to a protected path
+  after launch, or one replaced by a new file (a reinstall), is refused until the next
+  launch. A running session therefore loses access to tools that are reinstalled under it.
 
 ## Work done on request: the broker
 
 A restricted process can still ask an unrestricted one to run something: the user's
 systemd manager (`systemd-run --user`), D-Bus activation, a container daemon. Leave those
 sockets out of `unix`. For systemd, which test runners and job queues need, run
-`filter-broker` outside the policy and install `filter-client` as `systemd-run` and
-`systemctl` in a directory ahead of the real ones on the restricted `PATH`:
+`filter-broker` outside the policy (as a user service) and install `filter-client` as
+`systemd-run` and `systemctl` in a directory ahead of the real ones on the restricted
+`PATH`:
 
     filter-broker --socket $XDG_RUNTIME_DIR/filter-broker.sock \
         --policy policy.toml --filter /path/to/filter [--prefix NAME]...
+    ln -s ~/.local/lib/filter/filter-client ~/.local/lib/filter/shims/systemd-run
+    ln -s ~/.local/lib/filter/filter-client ~/.local/lib/filter/shims/systemctl
 
 The client forwards its arguments, working directory, environment and standard streams.
 The broker accepts `systemd-run --user` with the options common callers use and unit
@@ -55,14 +102,40 @@ as `filter --policy POLICY -- COMMAND`, so anything started through systemd stay
 restricted. `systemctl --user` read verbs pass; `stop`, `kill` and `reset-failed` only for
 units the broker started or whose names begin with a `--prefix`. A scope whose caller
 disconnects before it ends is killed. Peers of another user are ignored. List the
-broker's socket in the policy's `unix`.
+broker's socket in the policy's `unix`. It calls `/usr/bin/systemd-run` and
+`/usr/bin/systemctl`.
+
+## Kernel support
+
+| Landlock ABI | Enforced |
+|---|---|
+| 1 | reading, writing, listing, executing, creating and removing |
+| 2 | moving and linking files between directories |
+| 3 | truncating files |
+| 5 | device ioctls |
+| 6 | abstract Unix sockets and signals outside the domain |
+| 10 | connecting to Unix socket files (the `unix` list) |
+
+On a kernel that cannot enforce part of a policy, Filter refuses to run and names what is
+missing, unless the policy sets `best_effort = true`, in which case it applies the rest and
+prints what is not enforced. Without ABI 10 every Unix socket can be connected to,
+including the systemd manager's, so the broker is no longer the only way to systemd.
 
 ## What it does not cover
 
-Code the agent writes that a person later runs outside the policy.
+- Network access: Filter restricts the filesystem, sockets on it, abstract sockets and
+  signals, not TCP or UDP.
+- Code the agent writes that a person later runs outside the policy (a Git hook, a build
+  script, a deploy).
 
 ## Tests
 
 `cargo test`. `tests/launch.rs` runs commands through the built binary and checks each
-refusal against the same command succeeding without the policy; `tests/broker.rs` does the
-same through the broker and the user's real systemd manager (skipped without one).
+refusal against the same command succeeding without the policy. `tests/broker.rs` does the
+same through the broker and the user's real systemd manager; without a manager (hosted CI,
+or inside a Filter policy) each of those tests reports itself skipped, and fails instead
+when `FILTER_REQUIRE_SYSTEMD` is set.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

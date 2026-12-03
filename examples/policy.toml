@@ -1,0 +1,33 @@
+# An example policy for a coding-agent session. Paths starting with ~ are in $HOME.
+
+# Not readable, listable, writable or connectable.
+deny_read = [
+  "~/.ssh",               # keys, and the SSH agent socket if it lives here
+  "~/.gnupg",
+  "~/.local/share/keyrings",
+  "~/.aws", "~/.config/gh", "~/.docker/config.json",
+  "~/.mozilla",           # the operator's browser cookies
+]
+
+# Readable and executable, but not changed, replaced or removed. Files that run in the
+# operator's own sessions, and the files that decide how the agent is started.
+deny_write = [
+  "~/.bashrc", "~/.profile",
+  "~/.config/autostart", "~/.config/systemd/user",
+  "~/.local/lib/filter",  # where filter, filter-broker and filter-client are installed
+]
+
+# The only Unix socket files that may be connected to. Everything else, including the
+# user's systemd manager and D-Bus session bus, is refused.
+unix = [
+  "/run/user/1000/filter-broker.sock",
+]
+
+# Refuse abstract Unix sockets (X11, some D-Bus brokers) and signals to processes outside
+# the session. Both default to true.
+scope_abstract_unix = true
+scope_signals = true
+
+# On a kernel that cannot enforce part of this policy, refuse to run (false, the default)
+# or run with what it can enforce and say what it cannot (true).
+best_effort = false

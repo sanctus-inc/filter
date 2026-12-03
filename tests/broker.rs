@@ -23,8 +23,23 @@ impl Drop for Setup {
     }
 }
 
+/// Whether the user's systemd manager answers. Without one (CI, or inside a Filter
+/// policy, where its sockets are out of reach) each test says it was skipped, and fails
+/// instead when FILTER_REQUIRE_SYSTEMD is set, so a CI run cannot pass by skipping.
 fn user_manager() -> bool {
-    Command::new("systemctl")
+    let up = real_manager();
+    if !up {
+        assert!(
+            std::env::var_os("FILTER_REQUIRE_SYSTEMD").is_none(),
+            "no user systemd manager, and FILTER_REQUIRE_SYSTEMD is set"
+        );
+        eprintln!("skipped: no user systemd manager");
+    }
+    up
+}
+
+fn real_manager() -> bool {
+    Command::new("/usr/bin/systemctl")
         .args(["--user", "is-system-running"])
         .output()
         .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
@@ -105,7 +120,6 @@ fn q(p: &Path) -> String {
 #[test]
 fn a_command_started_through_systemd_stays_inside_the_policy() {
     if !user_manager() {
-        eprintln!("skipped: no user systemd manager");
         return;
     }
     let s = setup("scope");

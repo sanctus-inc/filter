@@ -2,6 +2,14 @@
 name = "filter"
 version = "0.1.0"
 edition = "2024"
+description = "Run a coding agent, or any program, inside a Landlock domain built from a deny list"
+license = "MIT"
+repository = "https://github.com/sanctus-inc/filter"
+readme = "README.md"
+keywords = ["landlock", "sandbox", "security", "agent", "linux"]
+categories = ["command-line-utilities", "os::linux-apis"]
+# The name "filter" is taken on crates.io; install from the repository.
+publish = false
 
 [dependencies]
 libc = "0.2.191"
