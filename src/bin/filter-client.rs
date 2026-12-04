@@ -1,7 +1,7 @@
 //! `systemd-run`, `systemctl` and `podman` inside the policy: install this binary under those names in
 //! a directory ahead of the real ones on the restricted session's `PATH`. It forwards the
 //! arguments, working directory, environment and standard streams to the broker
-//! (`FILTER_BROKER`, default `$XDG_RUNTIME_DIR/filter-broker.sock`) and exits with the
+//! (`FILTER_BROKER`, default `$XDG_RUNTIME_DIR/filter-broker/broker.sock`, the socket folder the README installs) and exits with the
 //! command's code, or 1 with the broker's reason when refused.
 
 use std::os::unix::net::UnixStream;
@@ -23,7 +23,7 @@ fn main() {
     }
     let sock = std::env::var("FILTER_BROKER").unwrap_or_else(|_| {
         format!(
-            "{}/filter-broker.sock",
+            "{}/filter-broker/broker.sock",
             std::env::var("XDG_RUNTIME_DIR").unwrap_or_default()
         )
     });
