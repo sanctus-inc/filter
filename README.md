@@ -109,6 +109,18 @@ disconnects before it ends is killed. Peers of another user are ignored. List th
 broker's socket in the policy's `unix`. It calls `/usr/bin/systemd-run` and
 `/usr/bin/systemctl`.
 
+Rootless containers cannot start inside the policy at all: Landlock needs `no_new_privs`,
+which stops `newuidmap` from using its file capability, and a Landlock domain may not
+change its mounts. Link `filter-client` as `podman` in the same shims directory and the
+broker runs `podman run` for the restricted process, outside the policy, in one shape
+only: `--rm` and `--network=none` required, `--pull=never` added (images must already be
+on the machine), and bind mounts checked against the policy. A read-only mount may not be,
+hold, or lie under a `deny_read` path; a writable one, also not a `deny_write` path, the
+policy file or the launcher. Every other option and every other podman command is
+refused, so a container reads and writes less than its caller could and has no network.
+
+    ln -s ~/.local/lib/filter/filter-client ~/.local/lib/filter/shims/podman
+
 ## Kernel support
 
 | Landlock ABI | Enforced |

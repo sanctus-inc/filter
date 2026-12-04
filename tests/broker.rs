@@ -65,6 +65,7 @@ fn setup(name: &str) -> Setup {
     let client = env!("CARGO_BIN_EXE_filter-client");
     symlink(client, dir.join("shims/systemd-run")).unwrap();
     symlink(client, dir.join("shims/systemctl")).unwrap();
+    symlink(client, dir.join("shims/podman")).unwrap();
     let broker = Command::new(env!("CARGO_BIN_EXE_filter-broker"))
         .args([
             "--socket",
@@ -282,4 +283,57 @@ fn resource_limits_reach_systemd_as_it_reads_them() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Through the shim and the real broker (no systemd needed): podman requests are checked
+/// against the policy, and an accepted one reaches the real podman, which here fails on an
+/// image that does not exist rather than being refused.
+#[test]
+fn podman_requests_are_checked_against_the_policy_and_forwarded() {
+    let s = setup("podman");
+    let secret = s.dir.join("secret");
+    for (script, why) in [
+        (
+            format!(
+                "podman run --rm --network=none -v {}:/k:ro img true",
+                q(&secret)
+            ),
+            "denies reading",
+        ),
+        (
+            "podman run --rm --network=host img true".to_string(),
+            "only none",
+        ),
+        ("podman exec x true".to_string(), "only podman run"),
+        // The policy file is write-denied for every launch, as the launcher denies it.
+        (
+            format!(
+                "podman run --rm --network=none -v {}:/p img true",
+                q(&s.policy)
+            ),
+            "denies writing",
+        ),
+    ] {
+        let out = inside(&s, &script);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{script}");
+        assert!(
+            err.contains("refused by the Filter broker") && err.contains(why),
+            "{script}: {err}"
+        );
+    }
+    if !Path::new("/usr/bin/podman").exists() {
+        eprintln!("skipped the forwarding half: no /usr/bin/podman");
+        return;
+    }
+    let out = inside(
+        &s,
+        &format!(
+            "podman run --rm --network=none -v {}:/k:ro filter-test-no-such-image true",
+            q(&s.dir.join("other"))
+        ),
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(!err.contains("refused by the Filter broker"), "{err}");
 }

@@ -1,4 +1,4 @@
-//! `systemd-run` and `systemctl` inside the policy: install this binary under both names in
+//! `systemd-run`, `systemctl` and `podman` inside the policy: install this binary under those names in
 //! a directory ahead of the real ones on the restricted session's `PATH`. It forwards the
 //! arguments, working directory, environment and standard streams to the broker
 //! (`FILTER_BROKER`, default `$XDG_RUNTIME_DIR/filter-broker.sock`) and exits with the
@@ -17,8 +17,8 @@ fn main() {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string();
-    if tool != "systemd-run" && tool != "systemctl" {
-        eprintln!("filter-client: install me as systemd-run or systemctl, not {tool}");
+    if !["systemd-run", "systemctl", "podman"].contains(&tool.as_str()) {
+        eprintln!("filter-client: install me as systemd-run, systemctl or podman, not {tool}");
         exit(1);
     }
     let sock = std::env::var("FILTER_BROKER").unwrap_or_else(|_| {

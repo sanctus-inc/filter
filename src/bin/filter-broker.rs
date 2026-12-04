@@ -1,6 +1,9 @@
 //! `filter-broker --socket PATH --policy FILE --filter PATH [--prefix NAME]...`: run outside
 //! the policy, as the same user, and start what restricted processes ask of systemd, with
-//! every command wrapped in Filter (src/broker.rs decides what is accepted). Refuses any
+//! every command wrapped in Filter (src/broker.rs decides what is accepted), and the
+//! offline `podman run` they cannot start themselves (src/podman.rs decides what is
+//! accepted; podman runs outside Filter, confined by its own namespaces and the checked
+//! mounts). Refuses any
 //! peer that is not the same user. Units it starts are remembered in
 //! `$XDG_STATE_HOME/filter/started` so they can be stopped later.
 //!
@@ -17,10 +20,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use filter::broker::{check_ctl, check_run, loader_var, wrapped};
+use filter::podman::check_podman;
 use filter::wire::{Reply, receive, reply};
+use filter::{Policy, normalize};
 
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
+const PODMAN: &str = "/usr/bin/podman";
 
 struct Config {
     policy: String,
@@ -129,7 +135,8 @@ fn serve(conn: UnixStream, cfg: &Config) {
             },
         );
     };
-    let (program, argv, unit) = match req.tool.as_str() {
+    // What to stop when the caller disconnects first: a scope by name, a container by pid.
+    let (program, argv, unit, proxy_stop) = match req.tool.as_str() {
         "systemd-run" => {
             let fresh = format!(
                 "filter-{}-{}",
@@ -144,6 +151,7 @@ fn serve(conn: UnixStream, cfg: &Config) {
                         SYSTEMD_RUN,
                         wrapped(&run, &cfg.filter, &cfg.policy),
                         run.scope.then_some(unit),
+                        false,
                     )
                 }
                 Err(why) => return refused(why),
@@ -154,7 +162,15 @@ fn serve(conn: UnixStream, cfg: &Config) {
             if let Err(why) = check_ctl(&req.argv, &started, &cfg.prefixes) {
                 return refused(why);
             }
-            (SYSTEMCTL, req.argv, None)
+            (SYSTEMCTL, req.argv, None, false)
+        }
+        "podman" => {
+            let checked = deny_lists(cfg)
+                .and_then(|(r, w)| check_podman(&req.argv, std::path::Path::new(&req.cwd), &r, &w));
+            match checked {
+                Ok(argv) => (PODMAN, argv, None, true),
+                Err(why) => return refused(why),
+            }
         }
         other => return refused(format!("unknown tool {other}")),
     };
@@ -175,7 +191,7 @@ fn serve(conn: UnixStream, cfg: &Config) {
         Ok(c) => c,
         Err(e) => return refused(format!("{program}: {e}")),
     };
-    if let Some(unit) = unit {
+    if unit.is_some() || proxy_stop {
         // Watch the connection: the client sends nothing more, so a read returns only when
         // it disconnects.
         let watch = conn.try_clone().ok();
@@ -186,9 +202,17 @@ fn serve(conn: UnixStream, cfg: &Config) {
                 let _ = w.read(&mut buf);
             }
             if unsafe { libc::kill(pid as i32, 0) } == 0 {
-                let _ = Command::new(SYSTEMCTL)
-                    .args(["--user", "kill", "--signal=SIGKILL", &unit])
-                    .status();
+                match &unit {
+                    Some(unit) => {
+                        let _ = Command::new(SYSTEMCTL)
+                            .args(["--user", "kill", "--signal=SIGKILL", unit])
+                            .status();
+                    }
+                    // podman run passes the signal to the container and removes it (--rm).
+                    None => unsafe {
+                        libc::kill(pid as i32, libc::SIGTERM);
+                    },
+                }
             }
         });
     }
@@ -200,6 +224,19 @@ fn serve(conn: UnixStream, cfg: &Config) {
             refused: None,
         },
     );
+}
+
+/// The policy's deny lists as the launcher applies them, read afresh for each request so
+/// an edited policy takes effect without a restart. The launcher and the policy file are
+/// write-denied as filter's main.rs denies them.
+fn deny_lists(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let text = std::fs::read_to_string(&cfg.policy).map_err(|e| format!("policy: {e}"))?;
+    let policy: Policy = toml::from_str(&text).map_err(|e| format!("policy: {e}"))?;
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
+    let norm = |v: &[String]| v.iter().map(|p| normalize(p, &home)).collect::<Vec<_>>();
+    let mut deny_write = norm(&policy.deny_write);
+    deny_write.extend([normalize(&cfg.filter, &home), normalize(&cfg.policy, &home)]);
+    Ok((norm(&policy.deny_read), deny_write))
 }
 
 fn remember(cfg: &Config, unit: &str) {
