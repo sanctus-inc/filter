@@ -251,12 +251,13 @@ the UDP rights instead of going by the number. Linux 7.3 (ABI 11) restricts both
   bind-mount source and checks it against the policy, then podman, outside the policy,
   resolves the same path again when it mounts it. A restricted process that can write a
   directory on that path can swap a component for a symbolic link in between, and podman
-  then mounts what the link points to, which may be a denied path. The planned fix is to
-  hold each checked source open and give podman the open file instead of the path, so
-  nothing is resolved twice. It has to be shown against a real podman before it ships:
-  podman writes the mount into the runtime's `config.json`, and if it turns the open file
-  back into a path on the way (resolving `/proc/self/fd/N`), the race returns unseen, so
-  the test must read `config.json` or trace the runtime's `mount` calls.
+  then mounts what the link points to, which may be a denied path. Handing podman an open
+  directory instead of a path does not work: podman refuses `/proc/PID/fd/N` of the
+  process holding it (`statfs ...: permission denied` from `podman create`, measured with podman 6.2),
+  most likely because rootless podman runs in its own user namespace, and the kernel lets a
+  process there read another process's descriptors only with `CAP_SYS_PTRACE` in that
+  process's namespace. Mount only paths whose directories the restricted process cannot
+  write, or leave `podman` out of the shims.
 - **The broker's end-to-end tests do not run inside a restricted session**, which cannot
   reach the user's systemd manager or start podman; run them outside the policy with
   `FILTER_REQUIRE_SYSTEMD=1 cargo test`, so a missing manager fails instead of skipping.
