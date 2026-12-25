@@ -150,6 +150,11 @@ pub fn check_podman(
         };
         let v = match name {
             "-v" | "--volume" => check_volume(&v, cwd, deny_read, deny_write)?,
+            // Without a value podman copies the variable, or every variable a pattern such as
+            // `FOO*` matches, from its own environment: the broker's, not the caller's.
+            "-e" | "--env" if !v.contains('=') => {
+                return Err(format!("--env {v} needs a value: NAME=VALUE"));
+            }
             "--network" | "--net" if v == "none" => {
                 offline = true;
                 v
@@ -381,6 +386,21 @@ mod tests {
             c.argv[c.image], "img:1",
             "the reference is marked for resolving"
         );
+    }
+
+    #[test]
+    fn an_environment_variable_needs_its_value() {
+        let d = dirs("env");
+        for e in ["-e HOME", "--env HOME", "--env=HOME", "-e FOO*", "--env=*"] {
+            let r = check(&d, &format!("run --rm --network=none {e} img"));
+            assert!(r.is_err(), "{e}");
+        }
+        for e in ["-e A=1", "--env=A=", "--env A=b=c"] {
+            assert!(
+                check(&d, &format!("run --rm --network=none {e} img")).is_ok(),
+                "{e}"
+            );
+        }
     }
 
     #[test]

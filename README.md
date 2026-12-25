@@ -178,6 +178,8 @@ only: `--rm` and `--network=none` required, `--pull=never` added, and bind mount
 against the policy. A read-only mount may not be, hold, or lie under a `deny_read` path; a
 writable one, also not a `deny_write` path, the policy file or the launcher. SELinux
 relabelling (`:z`, `:Z`) is refused, since it changes the labels of the mounted files.
+An `--env` needs its value (`NAME=VALUE`): without one, podman copies the variable, or
+every variable a pattern matches, from its own environment, which is the broker's.
 Every other option and every other podman command is refused, so a container reads and
 writes less than its caller could and has no network.
 
@@ -249,7 +251,10 @@ the UDP rights instead of going by the number. Linux 7.3 (ABI 11) restricts both
   directory on that path can swap a component for a symbolic link in between, and podman
   then mounts what the link points to, which may be a denied path. The planned fix is to
   hold each checked source open and give podman the open file instead of the path, so
-  nothing is resolved twice; it has to be shown against a real podman before it ships.
+  nothing is resolved twice. It has to be shown against a real podman before it ships:
+  podman writes the mount into the runtime's `config.json`, and if it turns the open file
+  back into a path on the way (resolving `/proc/self/fd/N`), the race returns unseen, so
+  the test must read `config.json` or trace the runtime's `mount` calls.
 - **The broker's end-to-end tests do not run inside a restricted session**, which cannot
   reach the user's systemd manager or start podman; run them outside the policy with
   `FILTER_REQUIRE_SYSTEMD=1 cargo test`, so a missing manager fails instead of skipping.
