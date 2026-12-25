@@ -226,10 +226,11 @@ the UDP rights instead of going by the number. Linux 7.3 (ABI 11) restricts both
 - **Opening the ephemeral port range opens every local service in it.** A test suite that
   starts servers on port 0 needs the range in `tcp_connect`, and Landlock cannot tell those
   servers from the operator's own services that happen to listen on a port in the same
-  range (editors, other agents, desktop tools). The planned fix is a network namespace per
-  session: the session gets its own loopback, so its servers can use any port while the
-  host's loopback is out of reach, and outbound traffic is forwarded by a user-mode network
-  stack (such as `pasta`) with the port lists still applied.
+  range (editors, other agents, desktop tools). Filter does not separate them: that takes
+  an address-aware rule, which Landlock does not have, or a network namespace with a
+  user-mode network stack, which is outside what Filter is. Where a workload needs it,
+  start `filter` inside a namespace made by such a tool (`pasta`, `unshare`), or keep
+  services that act on request off loopback ports in the range the policy opens.
 - **A service outside the policy can do what the policy refuses.** If a session can reach
   a process that runs as the operator outside Filter, the process acts with the operator's
   rights. Examples: a sync daemon's API that can share any folder, a local file server that
@@ -240,8 +241,9 @@ the UDP rights instead of going by the number. Linux 7.3 (ABI 11) restricts both
 - **Some token files cannot be denied.** Denying a path makes every directory above it
   list-only (see "How a deny list becomes Landlock rules"). A token kept in a directory
   whose files the session itself must create or replace, such as the agent's own
-  configuration directory, cannot be denied without breaking the agent. The network
-  namespace above removes the need where the token guards a loopback service.
+  configuration directory, cannot be denied without breaking the agent. Where the token
+  guards a loopback service, leaving that service's port out of the policy is what
+  protects it.
 - **A program that asks for MPTCP explicitly fails.** The socket filter refuses MPTCP
   sockets with `EPROTONOSUPPORT`; some programs (`curl --mptcp`) report an error instead of
   falling back to TCP.
