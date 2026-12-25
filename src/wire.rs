@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 //! The broker's protocol: one request per connection, a JSON line with the client's
 //! standard input, output and error passed alongside it (SCM_RIGHTS), and one JSON line
 //! back with the exit code or the reason the request was refused.

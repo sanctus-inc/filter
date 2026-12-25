@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 //! `filter --policy FILE -- PROGRAM [ARGS...]`: run PROGRAM inside the policy's Landlock
 //! domain (see lib.rs). The launcher's own executable and the policy file are always
 //! write-denied, so nothing running under the policy can change what the next launch

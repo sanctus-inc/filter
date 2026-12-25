@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 //! `systemd-run`, `systemctl` and `podman` inside the policy: install this binary under those names in
 //! a directory ahead of the real ones on the restricted session's `PATH`. It forwards the
 //! arguments, working directory, environment and standard streams to the broker

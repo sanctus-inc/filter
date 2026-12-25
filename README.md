@@ -228,4 +228,6 @@ when `FILTER_REQUIRE_SYSTEMD` is set.
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE).
+MIT + No Capture License (MITNC-1.1), see [LICENSE](LICENSE). Free for commercial and
+non-commercial use by anyone other than Excluded Parties; source-available (not OSI Open
+Source).

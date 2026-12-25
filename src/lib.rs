@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 //! Filter: start a program inside a Landlock domain built from a deny list.
 //!
 //! Landlock rules only grant access, so a policy written as exceptions ("everything except

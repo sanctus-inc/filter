@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 //! The kinds of socket a restricted process may create, enforced by a seccomp filter.
 //!
 //! Landlock's port rules apply to plain TCP and UDP sockets only. Other kinds reach the same

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 //! Through the real binary: each denial seen refusing a command started under the policy,
 //! and the same command seen succeeding without it (or on an allowed path), so a test that
 //! passes is one that could have failed.

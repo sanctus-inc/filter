@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 //! `filter-broker --socket PATH --policy FILE --filter PATH [--prefix NAME]...`: run outside
 //! the policy, as the same user, and start what restricted processes ask of systemd, with
 //! every command wrapped in Filter (src/broker.rs decides what is accepted), and the

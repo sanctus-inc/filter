@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
 //! The broker end to end, against the user's real systemd manager: a command started
 //! through `systemd-run` from inside the policy runs inside the policy too, its output
 //! reaches the caller, refused requests are refused, and the real systemd tools are out of
