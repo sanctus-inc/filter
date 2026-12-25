@@ -508,6 +508,10 @@ pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
         "create ruleset",
     )? as i32;
     for r in rules {
+        let allowed_access = rule_access(r.access, found);
+        if allowed_access == 0 {
+            continue;
+        }
         let c = CString::new(r.path.as_os_str().as_bytes())?;
         let pfd = unsafe {
             libc::open(
@@ -519,7 +523,7 @@ pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
             continue; // gone since it was listed: nothing to grant
         }
         let beneath = PathBeneath {
-            allowed_access: rule_access(r.access, found),
+            allowed_access,
             parent_fd: pfd,
         };
         let added = unsafe {
