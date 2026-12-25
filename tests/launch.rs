@@ -2,6 +2,7 @@
 //! and the same command seen succeeding without it (or on an allowed path), so a test that
 //! passes is one that could have failed.
 
+use std::net::{TcpListener, UdpSocket};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -28,10 +29,16 @@ impl Drop for Scratch {
     }
 }
 
-/// On a kernel older than ABI_FULL the policies run with best_effort, so the path tests
-/// still run; the socket test is skipped there, since such a kernel cannot restrict it.
+/// Whether this kernel enforces every part of a policy.
+fn full_kernel() -> bool {
+    filter::abi() >= filter::ABI_FULL && filter::net_supported() == filter::NET_ALL
+}
+
+/// On a kernel that cannot enforce every part of a policy the policies run with
+/// best_effort, so the path tests still run; the tests of what such a kernel cannot
+/// restrict are skipped there.
 fn policy(s: &Scratch, toml: &str) -> PathBuf {
-    let old = filter::abi() < filter::ABI_FULL;
+    let old = !full_kernel();
     let text = if old {
         format!("best_effort = true\n{toml}")
     } else {
@@ -194,7 +201,7 @@ fn a_denied_path_named_through_a_symbolic_link_denies_the_real_file() {
 #[test]
 fn a_policy_this_kernel_cannot_enforce_is_refused_without_best_effort() {
     let s = Scratch::new("abi");
-    if filter::abi() >= filter::ABI_FULL {
+    if full_kernel() {
         // Every part is enforceable here; the refusal itself is checked in unit tests.
         let out = filtered(&s.file("policy.toml", "best_effort = false"), "true");
         assert!(out.status.success());
@@ -240,4 +247,183 @@ fn a_socket_folder_covers_a_socket_made_after_launch() {
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.success(), expect, "listing {}", listed.display());
     }
+}
+
+fn ok(out: &Output) -> bool {
+    out.status.success()
+}
+
+#[test]
+fn a_tcp_port_is_connectable_only_when_listed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let s = Scratch::new("tcp");
+    let connect = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    assert!(
+        ok(&plain(&connect)),
+        "control: connectable without the policy"
+    );
+    let unlisted = filtered(&policy(&s, ""), &connect);
+    assert!(!ok(&unlisted), "no tcp_connect: refused");
+    assert!(String::from_utf8_lossy(&unlisted.stderr).contains("Permission denied"));
+    let next = policy(&s, &format!("tcp_connect = [{}]", port + 1));
+    assert!(
+        !ok(&filtered(&next, &connect)),
+        "the neighbouring port does not cover it"
+    );
+    let range = policy(
+        &s,
+        &format!("tcp_connect = [\"{}-{}\"]", port - 1, port + 1),
+    );
+    assert!(ok(&filtered(&range, &connect)), "a range covering it");
+    let listed = policy(&s, &format!("tcp_connect = [{port}]"));
+    let out = filtered(&listed, &connect);
+    assert!(ok(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    let all = policy(&s, "tcp_connect = [\"0-65535\"]");
+    assert!(ok(&filtered(&all, &connect)), "every port: unrestricted");
+}
+
+#[test]
+fn a_tcp_port_over_ipv6_is_refused_like_ipv4() {
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    let s = Scratch::new("tcp6");
+    let connect = format!("exec 3<>/dev/tcp/::1/{port}");
+    assert!(ok(&plain(&connect)), "control");
+    assert!(!ok(&filtered(&policy(&s, ""), &connect)));
+    let listed = policy(&s, &format!("tcp_connect = [{port}]"));
+    assert!(ok(&filtered(&listed, &connect)));
+}
+
+/// A Python script that creates a socket of one kind with raw system calls and connects it
+/// to 127.0.0.1:PORT, printing what happened; exits 0 only when it connected.
+fn raw_connect(family: i32, ty: i32, proto: i32, port: u16) -> String {
+    format!(
+        "python3 -I -c '
+import ctypes, os, socket, struct, sys
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.socket({family}, {ty}, {proto})
+if fd < 0: sys.exit(\"socket: \" + os.strerror(ctypes.get_errno()))
+a = struct.pack(\"=H\", 2) + struct.pack(\"!H4s8x\", {port}, socket.inet_aton(\"127.0.0.1\"))
+if libc.connect(fd, a, len(a)) < 0: sys.exit(\"connect: \" + os.strerror(ctypes.get_errno()))
+'"
+    )
+}
+
+#[test]
+fn sockets_that_reach_tcp_ports_around_landlock_are_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let s = Scratch::new("kinds");
+    let listed = policy(&s, &format!("tcp_connect = [{port}]"));
+    assert!(
+        ok(&filtered(&listed, &raw_connect(2, 1, 0, port))),
+        "plain TCP, listed port"
+    );
+    // MPTCP (protocol 262) and SMC (family 43) fall back to TCP against a TCP listener, and
+    // Landlock's port rules do not see them.
+    for (name, family, proto) in [("MPTCP", 2, 262), ("SMC", 43, 0)] {
+        let connect = raw_connect(family, 1, proto, port);
+        if !ok(&plain(&connect)) {
+            eprintln!("skipped {name}: not available on this kernel");
+            continue;
+        }
+        for pol in [policy(&s, ""), listed.clone()] {
+            let out = filtered(&pol, &connect);
+            assert!(!ok(&out), "{name} is not a way around tcp_connect");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("socket: "),
+                "{name} refused at socket(): {err}"
+            );
+        }
+    }
+    let open = policy(
+        &s,
+        "tcp_connect = [\"0-65535\"]\ntcp_bind = [\"0-65535\"]\nudp_bind = [\"0-65535\"]\nudp_send = [\"0-65535\"]",
+    );
+    let mptcp = raw_connect(2, 1, 262, port);
+    if ok(&plain(&mptcp)) {
+        assert!(
+            ok(&filtered(&open, &mptcp)),
+            "a policy that leaves the network open filters no sockets"
+        );
+    }
+}
+
+#[test]
+fn io_uring_is_refused_when_the_network_is_restricted() {
+    let setup = "python3 -I -c '
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+params = ctypes.create_string_buffer(120)
+sys.exit(0 if libc.syscall(425, 4, params) >= 0 else 1)
+'";
+    if !ok(&plain(setup)) {
+        eprintln!("skipped: io_uring is not available here");
+        return;
+    }
+    let s = Scratch::new("uring");
+    assert!(!ok(&filtered(&policy(&s, ""), setup)));
+}
+
+#[test]
+fn a_tcp_listener_needs_its_port_in_tcp_bind() {
+    let s = Scratch::new("bind");
+    let listen =
+        "python3 -I -c 'import socket; l=socket.socket(); l.bind((\"127.0.0.1\", 0)); l.listen()'";
+    assert!(ok(&plain(listen)), "control");
+    assert!(
+        !ok(&filtered(&policy(&s, ""), listen)),
+        "no tcp_bind: refused"
+    );
+    assert!(
+        !ok(&filtered(&policy(&s, "tcp_bind = [1]"), listen)),
+        "port 1 does not cover port 0"
+    );
+    assert!(
+        ok(&filtered(&policy(&s, "tcp_bind = [0]"), listen)),
+        "0: a port the kernel picks"
+    );
+}
+
+#[test]
+fn a_udp_datagram_is_sent_only_to_a_listed_port() {
+    if filter::net_supported() & filter::UDP_RIGHTS == 0 {
+        eprintln!("skipped: this kernel cannot restrict UDP");
+        return;
+    }
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .unwrap();
+    let port = rx.local_addr().unwrap().port();
+    let s = Scratch::new("udp");
+    let send = format!("exec 3<>/dev/udp/127.0.0.1/{port} && printf hi >&3");
+    let mut buf = [0u8; 8];
+    let mut received = || rx.recv(&mut buf).is_ok();
+    assert!(
+        ok(&plain(&send)) && received(),
+        "control: sent and received"
+    );
+    for (text, why) in [
+        ("udp_bind = [0]".to_string(), "no udp_send"),
+        (
+            format!("udp_bind = [0]\nudp_send = [{}]", port + 1),
+            "the neighbouring port",
+        ),
+        (
+            format!("udp_send = [{port}]"),
+            "sending binds a port the kernel picks: needs udp_bind 0",
+        ),
+    ] {
+        assert!(!ok(&filtered(&policy(&s, &text), &send)), "{why}: refused");
+        assert!(!received(), "{why}: nothing arrived");
+    }
+    let listed = policy(&s, &format!("udp_bind = [0]\nudp_send = [{port}]"));
+    let out = filtered(&listed, &send);
+    assert!(ok(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(received(), "the datagram arrived");
 }

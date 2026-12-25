@@ -24,6 +24,18 @@ unix = [
   "/run/user/1000/filter-broker",
 ]
 
+# The only ports that may be used; a policy without these lists allows no network access.
+# Ports match at any address, loopback included: a local service on a listed port is
+# reachable. ["0-65535"] leaves a right unrestricted.
+tcp_connect = [
+  443, 80,                # HTTPS and HTTP
+  22,                     # SSH, Git over SSH
+  53,                     # DNS answers too large for UDP
+]
+tcp_bind = [0]            # servers on a port the kernel picks (tests, language servers)
+udp_bind = [0]            # needed by any UDP socket that sends without binding first
+udp_send = [53]           # DNS
+
 # Refuse abstract Unix sockets (X11, some D-Bus brokers) and signals to processes outside
 # the session. Both default to true.
 scope_abstract_unix = true

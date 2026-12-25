@@ -21,8 +21,9 @@ the kernel on the process tree instead, whatever runs in it.
     cargo build --release
     install -D -t ~/.local/lib/filter target/release/filter target/release/filter-broker target/release/filter-client
 
-Requires Linux with Landlock. Every part of a policy is enforced from Landlock ABI 10;
-older kernels enforce less (see "Kernel support").
+Requires Linux with Landlock. Every part of a policy is enforced from Landlock ABI 10 on a
+kernel that also restricts UDP ports, such as Linux 7.3; older kernels enforce less (see
+"Kernel support").
 
 ## Policy
 
@@ -32,6 +33,10 @@ See [examples/policy.toml](examples/policy.toml). In short:
 deny_read  = ["~/.ssh", "~/.aws"]           # no read, write, list or connect
 deny_write = ["~/.bashrc", "~/.profile"]    # read and execute only
 unix       = ["/run/user/1000/filter-broker"]  # folders holding the only Unix sockets that may be connected
+tcp_connect = [443, 22, 53]                 # the only TCP ports that may be connected to, at any address
+tcp_bind   = [0]                            # the only TCP ports that may be listened on (0: kernel picks)
+udp_bind   = [0]                            # the only UDP ports that may be bound (0: kernel picks)
+udp_send   = [53]                           # the only UDP ports datagrams may be sent to
 scope_abstract_unix = true                  # refuse abstract sockets outside the domain
 scope_signals = true                        # refuse signals to processes outside it
 best_effort = false                         # refuse to run where the kernel cannot enforce all of it
@@ -84,6 +89,42 @@ Consequences:
   after launch, or one replaced by a new file (a reinstall), is refused until the next
   launch. A running session therefore loses access to tools that are reinstalled under it.
 
+## Network rules
+
+Each of `tcp_connect`, `tcp_bind`, `udp_bind` and `udp_send` lists the ports that right is
+granted on, as numbers or as `"LOW-HIGH"` ranges. A policy without them allows no network
+access at all: like Unix sockets, everything that reaches outside the session is refused
+unless the policy names it. A list that covers every port (`["0-65535"]`) leaves that right
+unrestricted.
+
+- Landlock matches the port, not the address. A port opened for remote hosts is also open
+  on loopback, so a service on this machine listening on a listed port is reachable from
+  the session. List the ports the session needs, and check `ss -ltnu` for local services on
+  them.
+- Port 0 in `tcp_bind` or `udp_bind` means "a port the kernel picks". A UDP socket that
+  sends without binding first is bound this way by the kernel, so sending needs `udp_bind =
+  [0]` as well as the destination in `udp_send`. DNS needs `udp_send = [53]`, `udp_bind =
+  [0]` and, for large answers, `tcp_connect = [53]`.
+- A program that starts a server on a port the kernel picks and then connects to it (many
+  test suites) needs `tcp_bind = [0]` and the ephemeral range in `tcp_connect`
+  (`/proc/sys/net/ipv4/ip_local_port_range`, often `"32768-60999"`). That range then
+  reaches every local service listening in it.
+- Listening is restricted, being connected to is not: a process outside the session can
+  connect to a port the session listens on.
+
+Landlock's port rules see only plain TCP and UDP sockets. An MPTCP socket
+(`IPPROTO_MPTCP`) or an SMC socket (`AF_SMC`) connects to a refused TCP port by falling
+back to TCP; `tests/launch.rs` shows both doing so on Linux 7.3. So whenever a policy
+restricts any network right, Filter also installs a seccomp filter that lets the session
+create only Unix, netlink, TCP, UDP and ping sockets. Other kinds fail with
+`EPROTONOSUPPORT` or `EAFNOSUPPORT`, as on a kernel without them; a program that asks for
+MPTCP explicitly (`curl --mptcp`) fails rather than falling back. `io_uring_setup` fails
+with `ENOSYS`, since io_uring can create sockets without the `socket()` call the filter
+checks, and so do system calls of another architecture (32-bit compatibility calls, x32),
+whose numbers the filter does not check. The filter is built for x86_64 and aarch64; on
+other architectures a policy that restricts the network is refused unless `best_effort`
+is set.
+
 ## Work done on request: the broker
 
 A restricted process can still ask an unrestricted one to run something: the user's
@@ -130,17 +171,23 @@ refused, so a container reads and writes less than its caller could and has no n
 | 3 | truncating files |
 | 5 | device ioctls |
 | 6 | abstract Unix sockets and signals outside the domain |
+| 4 | TCP ports (`tcp_connect`, `tcp_bind`) |
 | 10 | connecting to Unix socket files (the `unix` list) |
+| see below | UDP ports (`udp_bind`, `udp_send`) |
 
 On a kernel that cannot enforce part of a policy, Filter refuses to run and names what is
 missing, unless the policy sets `best_effort = true`, in which case it applies the rest and
 prints what is not enforced. Without ABI 10 every Unix socket can be connected to,
 including the systemd manager's, so the broker is no longer the only way to systemd.
 
+The kernel headers place UDP rights and Unix socket files at ABI numbers that differ from
+the kernels Filter was measured on, so Filter asks the running kernel whether it accepts
+the UDP rights instead of going by the number. Linux 7.3 (ABI 11) restricts both.
+
 ## What it does not cover
 
-- Network access: Filter restricts the filesystem, sockets on it, abstract sockets and
-  signals, not TCP or UDP.
+- Which address a TCP or UDP port is reached at: rules are by port (see "Network rules").
+- Data carried out through a port the policy opens, for example over HTTPS to any host.
 - Code the agent writes that a person later runs outside the policy (a Git hook, a build
   script, a deploy).
 

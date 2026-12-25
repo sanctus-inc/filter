@@ -11,9 +11,17 @@
 //! next launch (fail closed).
 //!
 //! Unix socket files may be connected only where the policy lists them (`unix`).
+//!
+//! TCP and UDP ports may be bound, connected to or sent to only where the policy lists them
+//! (`tcp_connect`, `tcp_bind`, `udp_bind`, `udp_send`). Landlock matches a port whatever
+//! the address, so a listed port is open on loopback and on remote hosts alike: a local
+//! service on a listed port is reachable. A list covering every port leaves that right
+//! unrestricted. Landlock checks plain TCP and UDP sockets only, so a policy that restricts
+//! any of these also limits which sockets may be created (`sockets`).
 
 pub mod broker;
 pub mod podman;
+pub mod sockets;
 pub mod wire;
 
 use std::collections::BTreeSet;
@@ -23,6 +31,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
 
 /// The Landlock ABI that enforces every part of a policy: RESOLVE_UNIX (bit 16), which
 /// restricts connecting to Unix socket files, arrived in ABI 10 (measured on the kernels
@@ -43,6 +52,15 @@ pub const FULL: u64 = FS_ALL & !RESOLVE_UNIX;
 pub const READ_ONLY: u64 = EXECUTE | READ_FILE | READ_DIR;
 /// The rights the kernel accepts on a rule for a file rather than a directory.
 pub const FILE_RIGHTS: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV | RESOLVE_UNIX;
+pub const BIND_TCP: u64 = 1 << 0;
+pub const CONNECT_TCP: u64 = 1 << 1;
+pub const BIND_UDP: u64 = 1 << 2;
+pub const SEND_UDP: u64 = 1 << 3;
+pub const TCP_RIGHTS: u64 = BIND_TCP | CONNECT_TCP;
+pub const UDP_RIGHTS: u64 = BIND_UDP | SEND_UDP;
+pub const NET_ALL: u64 = TCP_RIGHTS | UDP_RIGHTS;
+const RULE_PATH_BENEATH: u32 = 1;
+const RULE_NET_PORT: u32 = 2;
 const SCOPE_ABSTRACT_UNIX: u64 = 1;
 const SCOPE_SIGNAL: u64 = 2;
 
@@ -58,6 +76,19 @@ pub struct Policy {
     /// Unix socket files the program may connect to; every other one is refused.
     #[serde(default)]
     pub unix: Vec<String>,
+    /// TCP ports the program may connect to, at any address; every other is refused.
+    #[serde(default)]
+    pub tcp_connect: Vec<Ports>,
+    /// TCP ports the program may listen on; 0 is "a port the kernel picks".
+    #[serde(default)]
+    pub tcp_bind: Vec<Ports>,
+    /// UDP ports the program may bind; 0 is "a port the kernel picks", which a UDP socket
+    /// also needs when it sends without binding first.
+    #[serde(default)]
+    pub udp_bind: Vec<Ports>,
+    /// UDP ports the program may send datagrams to, at any address.
+    #[serde(default)]
+    pub udp_send: Vec<Ports>,
     /// Refuse abstract Unix sockets and signals to processes outside the domain.
     #[serde(default = "yes")]
     pub scope_abstract_unix: bool,
@@ -67,6 +98,85 @@ pub struct Policy {
     /// not enforced, instead of refusing to run.
     #[serde(default)]
     pub best_effort: bool,
+}
+
+/// A port or an inclusive range of ports: `443` or `"32768-60999"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ports {
+    pub lo: u16,
+    pub hi: u16,
+}
+
+impl std::str::FromStr for Ports {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Ports, String> {
+        let bad = || format!("{s:?} is not a port or a range LOW-HIGH of ports 0-65535");
+        let port = |t: &str| t.trim().parse::<u16>().map_err(|_| bad());
+        let (lo, hi) = match s.split_once('-') {
+            Some((a, b)) => (port(a)?, port(b)?),
+            None => (port(s)?, port(s)?),
+        };
+        if lo > hi {
+            return Err(bad());
+        }
+        Ok(Ports { lo, hi })
+    }
+}
+
+impl<'de> Deserialize<'de> for Ports {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Ports, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Ports;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a port 0-65535 or a string \"LOW-HIGH\"")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Ports, E> {
+                let p = u16::try_from(v).map_err(|_| E::custom(format!("{v} is not a port")))?;
+                Ok(Ports { lo: p, hi: p })
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Ports, E> {
+                self.visit_i64(i64::try_from(v).unwrap_or(-1))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Ports, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The network part of a policy as Landlock sees it: the rights restricted, and per port
+/// the rights granted.
+#[derive(Debug, PartialEq, Eq, Default)]
+pub struct Net {
+    pub handled: u64,
+    pub ports: std::collections::BTreeMap<u16, u64>,
+}
+
+/// Each list restricts its right unless it covers every port, which grants what leaving
+/// the right unrestricted grants, without 65,536 rules.
+pub fn net(policy: &Policy) -> Net {
+    let mut n = Net::default();
+    for (list, right) in [
+        (&policy.tcp_connect, CONNECT_TCP),
+        (&policy.tcp_bind, BIND_TCP),
+        (&policy.udp_bind, BIND_UDP),
+        (&policy.udp_send, SEND_UDP),
+    ] {
+        let mut open = BTreeSet::new();
+        for r in list {
+            open.extend(r.lo..=r.hi);
+        }
+        if open.len() == 1 << 16 {
+            continue;
+        }
+        n.handled |= right;
+        for p in open {
+            *n.ports.entry(p).or_default() |= right;
+        }
+    }
+    n
 }
 
 /// The filesystem rights a kernel of Landlock ABI `abi` can restrict.
@@ -82,8 +192,30 @@ pub fn fs_rights(abi: i32) -> u64 {
     (1 << top) - 1
 }
 
-/// What `policy` asks for that a kernel of ABI `abi` cannot enforce.
-pub fn unenforced(abi: i32, policy: &Policy) -> Vec<String> {
+/// What the running kernel and build can enforce.
+#[derive(Debug, Clone, Copy)]
+pub struct Kernel {
+    /// The Landlock ABI (`abi`).
+    pub abi: i32,
+    /// The network rights Landlock restricts (`net_supported`).
+    pub net: u64,
+    /// Whether this architecture has the socket filter (`sockets`).
+    pub socket_filter: bool,
+}
+
+impl Kernel {
+    pub fn this() -> Kernel {
+        Kernel {
+            abi: abi(),
+            net: net_supported(),
+            socket_filter: sockets::supported(),
+        }
+    }
+}
+
+/// What `policy` asks for that kernel `k` cannot enforce.
+pub fn unenforced(k: &Kernel, policy: &Policy) -> Vec<String> {
+    let abi = k.abi;
     let mut v = Vec::new();
     if abi < 1 {
         v.push("Landlock is not available".to_string());
@@ -104,7 +236,43 @@ pub fn unenforced(abi: i32, policy: &Policy) -> Vec<String> {
             "connecting to Unix socket files (needs ABI {ABI_FULL}, kernel has {abi})"
         ));
     }
+    let asked = net(policy).handled;
+    if asked != 0 && !k.socket_filter {
+        v.push("MPTCP, SMC and other sockets that bypass port rules (no socket filter for this architecture)".to_string());
+    }
+    let missing = asked & !k.net;
+    if missing & TCP_RIGHTS != 0 {
+        v.push(format!("TCP ports (needs ABI 4, kernel has {abi})"));
+    }
+    if missing & UDP_RIGHTS != 0 {
+        v.push("UDP ports (this kernel does not restrict them)".to_string());
+    }
     v
+}
+
+/// The network rights this kernel can restrict, found by asking it: the ABI number that
+/// brought UDP differs between the kernel headers and the kernels measured.
+pub fn net_supported() -> u64 {
+    for bits in [NET_ALL, TCP_RIGHTS] {
+        let attr = RulesetAttr {
+            handled_access_fs: 0,
+            handled_access_net: bits,
+            scoped: 0,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &attr as *const RulesetAttr,
+                std::mem::size_of::<RulesetAttr>(),
+                0u32,
+            )
+        };
+        if fd >= 0 {
+            unsafe { libc::close(fd as i32) };
+            return bits;
+        }
+    }
+    0
 }
 
 fn yes() -> bool {
@@ -257,6 +425,12 @@ struct PathBeneath {
     parent_fd: i32,
 }
 
+#[repr(C)]
+struct NetPort {
+    allowed_access: u64,
+    port: u64,
+}
+
 fn check(r: libc::c_long, what: &str) -> io::Result<libc::c_long> {
     if r < 0 {
         let e = io::Error::last_os_error();
@@ -269,9 +443,10 @@ pub fn abi() -> i32 {
     unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1u32) as i32 }
 }
 
-/// Whether to run on a kernel of ABI `abi`: the parts not enforced (to report), or why not.
-pub fn admit(abi: i32, policy: &Policy) -> Result<Vec<String>, String> {
-    let missing = unenforced(abi, policy);
+/// Whether to run on kernel `k`: the parts not enforced (to report), or why not.
+pub fn admit(k: &Kernel, policy: &Policy) -> Result<Vec<String>, String> {
+    let abi = k.abi;
+    let missing = unenforced(k, policy);
     if abi < 1 || (!missing.is_empty() && !policy.best_effort) {
         let hint = if abi < 1 {
             ""
@@ -294,8 +469,9 @@ pub fn rule_access(access: u64, abi: i32) -> u64 {
 
 /// Restrict this process, and everything it starts, to `rules`.
 pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
-    let found = abi();
-    for m in admit(found, policy).map_err(io::Error::other)? {
+    let kernel = Kernel::this();
+    let (found, net_ok) = (kernel.abi, kernel.net);
+    for m in admit(&kernel, policy).map_err(io::Error::other)? {
         eprintln!("filter: not enforced on this kernel: {m}");
     }
     let handled = fs_rights(found);
@@ -310,9 +486,11 @@ pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
     } else {
         0
     };
+    let wanted = net(policy);
+    let handled_net = wanted.handled & net_ok;
     let attr = RulesetAttr {
         handled_access_fs: handled,
-        handled_access_net: 0,
+        handled_access_net: handled_net,
         scoped,
     };
     let fd = check(
@@ -345,13 +523,35 @@ pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
             libc::syscall(
                 libc::SYS_landlock_add_rule,
                 fd,
-                1u32,
+                RULE_PATH_BENEATH,
                 &beneath as *const PathBeneath,
                 0u32,
             )
         };
         unsafe { libc::close(pfd) };
         check(added, &format!("rule for {}", r.path.display()))?;
+    }
+    for (&port, &rights) in &wanted.ports {
+        let rights = rights & handled_net;
+        if rights == 0 {
+            continue;
+        }
+        let rule = NetPort {
+            allowed_access: rights,
+            port: port.into(),
+        };
+        check(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    fd,
+                    RULE_NET_PORT,
+                    &rule as *const NetPort,
+                    0u32,
+                )
+            },
+            &format!("rule for port {port}"),
+        )?;
     }
     check(
         unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } as libc::c_long,
@@ -362,6 +562,9 @@ pub fn restrict(rules: &[Rule], policy: &Policy) -> io::Result<()> {
         "restrict",
     )?;
     unsafe { libc::close(fd) };
+    if wanted.handled != 0 {
+        sockets::restrict()?;
+    }
     Ok(())
 }
 
@@ -496,15 +699,15 @@ mod tests {
             deny_read: vec!["/x".into()],
             ..Default::default()
         };
-        assert!(unenforced(ABI_FULL, &p).is_empty());
-        let nine = unenforced(9, &p);
+        assert!(unenforced(&k(ABI_FULL, NET_ALL), &p).is_empty());
+        let nine = unenforced(&k(9, NET_ALL), &p);
         assert_eq!(nine.len(), 1);
         assert!(nine[0].contains("Unix socket"));
-        assert_eq!(unenforced(5, &p).len(), 2);
-        assert_eq!(unenforced(2, &p).len(), 3);
+        assert_eq!(unenforced(&k(5, NET_ALL), &p).len(), 2);
+        assert_eq!(unenforced(&k(2, NET_ALL), &p).len(), 3);
         let none = Policy::default();
         assert_eq!(
-            unenforced(5, &none).len(),
+            unenforced(&k(5, NET_ALL), &none).len(),
             1,
             "no scopes asked, no protected files"
         );
@@ -516,15 +719,19 @@ mod tests {
             scope_signals: true,
             ..Default::default()
         };
-        assert!(admit(ABI_FULL, &strict).unwrap().is_empty());
-        assert!(admit(9, &strict).unwrap_err().contains("Unix socket"));
+        assert!(admit(&k(ABI_FULL, NET_ALL), &strict).unwrap().is_empty());
+        assert!(
+            admit(&k(9, NET_ALL), &strict)
+                .unwrap_err()
+                .contains("Unix socket")
+        );
         let lenient = Policy {
             best_effort: true,
             ..strict
         };
-        assert_eq!(admit(9, &lenient).unwrap().len(), 1);
+        assert_eq!(admit(&k(9, NET_ALL), &lenient).unwrap().len(), 1);
         assert!(
-            admit(0, &lenient).is_err(),
+            admit(&k(0, 0), &lenient).is_err(),
             "no Landlock at all is refused even so"
         );
     }
@@ -534,5 +741,115 @@ mod tests {
         assert_eq!(rule_access(FULL, 1), (1 << 13) - 1);
         assert_eq!(rule_access(READ_ONLY | RESOLVE_UNIX, 9), READ_ONLY);
         assert_eq!(rule_access(FULL, ABI_FULL), FULL);
+    }
+
+    fn k(abi: i32, net: u64) -> Kernel {
+        Kernel {
+            abi,
+            net,
+            socket_filter: true,
+        }
+    }
+
+    #[test]
+    fn an_architecture_without_the_socket_filter_is_named_when_the_network_is_restricted() {
+        let bare = Kernel {
+            socket_filter: false,
+            ..k(ABI_FULL, NET_ALL)
+        };
+        let missing = unenforced(&bare, &Policy::default());
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("MPTCP"));
+        let open = pol(r#"
+            tcp_connect = ["0-65535"]
+            tcp_bind = ["0-65535"]
+            udp_bind = ["0-65535"]
+            udp_send = ["0-65535"]
+        "#)
+        .unwrap();
+        assert!(
+            unenforced(&bare, &open).is_empty(),
+            "no network restricted, no filter needed"
+        );
+    }
+
+    fn pol(text: &str) -> Result<Policy, toml::de::Error> {
+        toml::from_str(text)
+    }
+
+    #[test]
+    fn a_policy_without_network_lists_restricts_every_network_right() {
+        let n = net(&Policy::default());
+        assert_eq!(n.handled, NET_ALL);
+        assert!(n.ports.is_empty(), "and opens no port");
+    }
+
+    #[test]
+    fn listed_ports_and_ranges_are_granted_only_their_own_right() {
+        let p = pol(r#"
+            tcp_connect = [443, "8000-8002"]
+            udp_send = [53]
+            udp_bind = [0]
+        "#)
+        .unwrap();
+        let n = net(&p);
+        assert_eq!(n.handled, NET_ALL);
+        assert_eq!(n.ports.get(&443), Some(&CONNECT_TCP));
+        for port in [8000, 8002] {
+            assert_eq!(n.ports.get(&port), Some(&CONNECT_TCP), "{port}");
+        }
+        assert_eq!(n.ports.get(&7999), None, "the port below a range");
+        assert_eq!(n.ports.get(&8003), None, "the port above a range");
+        assert_eq!(n.ports.get(&53), Some(&SEND_UDP));
+        assert_eq!(n.ports.get(&0), Some(&BIND_UDP));
+    }
+
+    #[test]
+    fn a_list_covering_every_port_leaves_its_right_unrestricted() {
+        let all = net(&pol(r#"tcp_connect = ["0-65535"]"#).unwrap());
+        assert_eq!(all.handled, NET_ALL & !CONNECT_TCP);
+        assert!(all.ports.is_empty());
+        let split = net(&pol(r#"tcp_connect = ["0-100", "101-65535"]"#).unwrap());
+        assert_eq!(split.handled, NET_ALL & !CONNECT_TCP, "covered in pieces");
+        let one_short = net(&pol(r#"tcp_connect = ["1-65535"]"#).unwrap());
+        assert_eq!(
+            one_short.handled, NET_ALL,
+            "port 0 left out: still restricted"
+        );
+    }
+
+    #[test]
+    fn a_port_out_of_range_or_a_reversed_range_is_refused() {
+        assert!(pol("tcp_connect = [65535]").is_ok());
+        assert!(pol("tcp_connect = [65536]").is_err());
+        assert!(pol("tcp_connect = [-1]").is_err());
+        assert!(pol(r#"tcp_connect = ["0-65535"]"#).is_ok());
+        assert!(pol(r#"tcp_connect = ["0-65536"]"#).is_err());
+        assert!(pol(r#"tcp_connect = ["9-8"]"#).is_err());
+        assert!(pol(r#"tcp_connect = ["8-8"]"#).is_ok());
+        assert!(pol(r#"tcp_connect = ["http"]"#).is_err());
+    }
+
+    #[test]
+    fn a_kernel_that_cannot_restrict_a_network_right_names_it() {
+        let p = Policy::default();
+        assert!(unenforced(&k(ABI_FULL, NET_ALL), &p).is_empty());
+        let tcp_only = unenforced(&k(ABI_FULL, TCP_RIGHTS), &p);
+        assert_eq!(tcp_only.len(), 1);
+        assert!(tcp_only[0].contains("UDP"));
+        let none = unenforced(&k(3, 0), &p);
+        assert!(none.iter().any(|m| m.contains("TCP")));
+        assert!(none.iter().any(|m| m.contains("UDP")));
+        let open = pol(r#"
+            tcp_connect = ["0-65535"]
+            tcp_bind = ["0-65535"]
+            udp_bind = ["0-65535"]
+            udp_send = ["0-65535"]
+        "#)
+        .unwrap();
+        assert!(
+            unenforced(&k(ABI_FULL, 0), &open).is_empty(),
+            "nothing asked of the network, nothing missing"
+        );
     }
 }
