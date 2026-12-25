@@ -256,6 +256,21 @@ fn ok(out: &Output) -> bool {
     out.status.success()
 }
 
+/// Whether a control, the same action without the policy, succeeded. Inside a restricted
+/// session (this suite run by an agent under Filter) a control can fail for reasons outside
+/// the code under test; the test then says it was skipped, and fails instead when
+/// FILTER_REQUIRE_CONTROLS is set, so a run that must cover everything cannot pass by skipping.
+fn control(passed: bool, what: &str) -> bool {
+    if !passed {
+        assert!(
+            std::env::var_os("FILTER_REQUIRE_CONTROLS").is_none(),
+            "control failed ({what}), and FILTER_REQUIRE_CONTROLS is set"
+        );
+        eprintln!("skipped: control failed ({what}); is this process itself restricted?");
+    }
+    passed
+}
+
 #[test]
 fn a_tcp_port_is_connectable_only_when_listed() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -330,8 +345,10 @@ fn sockets_that_reach_tcp_ports_around_landlock_are_refused() {
     // Landlock's port rules do not see them.
     for (name, family, proto) in [("MPTCP", 2, 262), ("SMC", 43, 0)] {
         let connect = raw_connect(family, 1, proto, port);
-        if !ok(&plain(&connect)) {
-            eprintln!("skipped {name}: not available on this kernel");
+        if !control(
+            ok(&plain(&connect)),
+            &format!("{name} connects without the policy"),
+        ) {
             continue;
         }
         for pol in [policy(&s, ""), listed.clone()] {
@@ -365,8 +382,7 @@ libc = ctypes.CDLL(None, use_errno=True)
 params = ctypes.create_string_buffer(120)
 sys.exit(0 if libc.syscall(425, 4, params) >= 0 else 1)
 '";
-    if !ok(&plain(setup)) {
-        eprintln!("skipped: io_uring is not available here");
+    if !control(ok(&plain(setup)), "io_uring_setup without the policy") {
         return;
     }
     let s = Scratch::new("uring");
@@ -407,10 +423,9 @@ fn a_udp_datagram_is_sent_only_to_a_listed_port() {
     let send = format!("exec 3<>/dev/udp/127.0.0.1/{port} && printf hi >&3");
     let mut buf = [0u8; 8];
     let mut received = || rx.recv(&mut buf).is_ok();
-    assert!(
-        ok(&plain(&send)) && received(),
-        "control: sent and received"
-    );
+    if !control(ok(&plain(&send)) && received(), "UDP sent and received") {
+        return;
+    }
     for (text, why) in [
         ("udp_bind = [0]".to_string(), "no udp_send"),
         (
@@ -429,4 +444,48 @@ fn a_udp_datagram_is_sent_only_to_a_listed_port() {
     let out = filtered(&listed, &send);
     assert!(ok(&out), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(received(), "the datagram arrived");
+}
+
+#[test]
+fn a_denied_file_made_after_launch_under_a_linked_folder_stays_denied() {
+    let s = Scratch::new("later");
+    std::fs::create_dir(s.0.join("real")).unwrap();
+    std::os::unix::fs::symlink(s.0.join("real"), s.0.join("link")).unwrap();
+    let named = s.0.join("link/secret"); // does not exist at launch
+    let actual = s.0.join("real/secret");
+    let pol = policy(
+        &s,
+        &format!("deny_read = [{:?}]", named.display().to_string()),
+    );
+    let ready = s.0.join("ready");
+    // The session starts first and waits; the file appears while it runs.
+    let script = format!(
+        "while [ ! -e {} ]; do sleep 0.05; done; cat {} && exit 3; cat {} && exit 4; exit 0",
+        q(&ready),
+        q(&actual),
+        q(&named)
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_filter"))
+        .args([
+            "--policy",
+            pol.to_str().unwrap(),
+            "--",
+            "bash",
+            "-c",
+            &script,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::fs::write(&actual, "hush").unwrap();
+    std::fs::write(&ready, "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "3: read through its real path, 4: through the link ({})",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(ok(&plain(&format!("cat {}", q(&actual)))), "control");
 }

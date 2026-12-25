@@ -97,7 +97,6 @@ fn setup(name: &str) -> Setup {
             "--prefix",
             "filter-test-",
         ])
-        .env("XDG_STATE_HOME", dir.join("state"))
         .spawn()
         .unwrap();
     let t = Instant::now();
@@ -289,6 +288,84 @@ fn a_unit_the_broker_started_can_be_stopped_through_it() {
 }
 
 #[test]
+fn naming_a_unit_that_exists_neither_starts_nor_claims_it() {
+    if !user_manager() {
+        return;
+    }
+    let s = setup("claim");
+    // A unit the broker did not start (outside the prefix the test broker is given).
+    let victim = format!("victim-{}", std::process::id());
+    let started = Command::new("/usr/bin/systemd-run")
+        .args([
+            "--user",
+            "--collect",
+            "-q",
+            &format!("--unit={victim}"),
+            "sleep",
+            "60",
+        ])
+        .status()
+        .unwrap();
+    assert!(started.success(), "control: the victim unit starts");
+    let out = inside(
+        &s,
+        &format!(
+            "systemd-run --user -q --unit={victim} true; echo run=$?; \
+             systemctl --user stop {victim}.service; echo stop=$?"
+        ),
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let alive = Command::new("/usr/bin/systemctl")
+        .args(["--user", "is-active", "-q", &format!("{victim}.service")])
+        .status()
+        .unwrap()
+        .success();
+    let _ = Command::new("/usr/bin/systemctl")
+        .args(["--user", "stop", &format!("{victim}.service")])
+        .status();
+    assert!(err.contains("already exists"), "{err}");
+    assert!(
+        !text.contains("stop=0"),
+        "the existing unit was stoppable: {text} {err}"
+    );
+    assert!(alive, "the existing unit was stopped");
+}
+
+#[test]
+fn systemctl_runs_no_pager_the_caller_names() {
+    if !user_manager() {
+        return;
+    }
+    if Command::new("script").arg("--version").output().is_err() {
+        eprintln!("skipped: no script(1) to give systemctl a terminal");
+        return;
+    }
+    let s = setup("pager");
+    let marker = s.dir.join("pager-ran");
+    let pager = s.dir.join("pager.sh");
+    std::fs::write(
+        &pager,
+        format!("#!/bin/sh\ntouch {}\ncat >/dev/null\n", q(&marker)),
+    )
+    .unwrap();
+    std::fs::set_permissions(&pager, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // script(1) gives the command a terminal, so systemctl would start a pager.
+    let out = inside(
+        &s,
+        &format!(
+            "SYSTEMD_PAGER={p} PAGER={p} script -qec 'systemctl --user status' /dev/null",
+            p = q(&pager)
+        ),
+    );
+    assert!(
+        !marker.exists(),
+        "the caller's pager ran outside the policy: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn resource_limits_reach_systemd_as_it_reads_them() {
     if !user_manager() {
         return;
@@ -344,15 +421,60 @@ fn podman_requests_are_checked_against_the_policy_and_forwarded() {
             "{script}: {err}"
         );
     }
-    if !Path::new("/usr/bin/podman").exists() {
-        eprintln!("skipped the forwarding half: no /usr/bin/podman");
+    // The rest needs a podman that runs here: outside any Filter policy (newuidmap cannot
+    // gain its capability under no_new_privs).
+    let images = Command::new("/usr/bin/podman")
+        .args(["images", "--no-trunc", "--format", "{{.ID}}"])
+        .output();
+    let Some(listing) = images.ok().filter(|o| o.status.success()) else {
+        assert!(
+            std::env::var_os("FILTER_REQUIRE_SYSTEMD").is_none(),
+            "podman cannot run here, and FILTER_REQUIRE_SYSTEMD is set"
+        );
+        eprintln!("skipped the forwarding half: podman cannot run here");
         return;
+    };
+    let out = inside(
+        &s,
+        "podman run --rm --network=none filter-test-no-such-image true",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("not on this machine"),
+        "a missing image: {err}"
+    );
+    for transport in [
+        "oci-archive:/tmp/x.tar",
+        "tarball:x",
+        "containers-storage:x",
+    ] {
+        let out = inside(
+            &s,
+            &format!("podman run --rm --network=none {transport} true"),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("refused by the Filter broker"),
+            "{transport}: {err}"
+        );
     }
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    let Some(id) = listing
+        .lines()
+        .next()
+        .map(|l| l.trim_start_matches("sha256:"))
+    else {
+        eprintln!("skipped forwarding a local image: none on this machine");
+        return;
+    };
+    // A local image reaches the real podman by its ID; the command does not exist in it,
+    // so podman fails, but not by refusal.
     let out = inside(
         &s,
         &format!(
-            "podman run --rm --network=none -v {}:/k:ro filter-test-no-such-image true",
-            q(&s.dir.join("other"))
+            "podman run --rm --network=none -v {}:/k:ro {} /filter-test-no-such-command",
+            q(&s.dir.join("other")),
+            &id[..12]
         ),
     );
     let err = String::from_utf8_lossy(&out.stderr);

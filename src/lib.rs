@@ -304,17 +304,27 @@ pub fn normalize(raw: &str, home: &Path) -> PathBuf {
         Some(rest) => home.join(rest.trim_start_matches('/')),
         None => PathBuf::from(raw),
     };
+    // One component at a time, so every existing ancestor is resolved through its links
+    // even when the path itself does not exist yet: `~/Desktop/Secret` under a linked
+    // `~/Desktop` must name the folder the link points to, or the walk in `rules` never
+    // reaches it and a secret created there later is readable. `..` then steps up from
+    // where the links led, as the kernel does.
     let mut out = PathBuf::from("/");
     for c in p.components() {
         match c {
             Component::ParentDir => {
                 out.pop();
             }
-            Component::Normal(n) => out.push(n),
+            Component::Normal(n) => {
+                out.push(n);
+                if let Ok(real) = std::fs::canonicalize(&out) {
+                    out = real;
+                }
+            }
             _ => {}
         }
     }
-    std::fs::canonicalize(&out).unwrap_or(out)
+    out
 }
 
 fn strictly_under(child: &Path, parent: &Path) -> bool {
@@ -674,6 +684,33 @@ mod tests {
         let r = rules(&set(&["/home/me/.ssh"]), &BTreeSet::new(), &socks, &list).unwrap();
         assert_eq!(access(&r, "/home/me/.ssh/agent.sock"), None);
         assert_eq!(access(&r, "/run/ok.sock"), Some(RESOLVE_UNIX));
+    }
+
+    #[test]
+    fn a_path_that_does_not_exist_yet_is_resolved_through_its_linked_ancestors() {
+        let d = std::env::temp_dir().join(format!("filter-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("real/inner")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        let real = std::fs::canonicalize(d.join("real")).unwrap();
+        let home = Path::new("/nonexistent-home");
+        let raw = |p: &str| d.join(p).display().to_string();
+        assert_eq!(normalize(&raw("link/secret"), home), real.join("secret"));
+        assert_eq!(
+            normalize(&raw("link/new/deeper"), home),
+            real.join("new/deeper")
+        );
+        assert_eq!(
+            normalize(&raw("link/inner"), home),
+            real.join("inner"),
+            "existing"
+        );
+        // `..` after a link steps up from the link's target, as the kernel resolves it.
+        assert_eq!(
+            normalize(&raw("link/inner/../secret"), home),
+            real.join("secret")
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

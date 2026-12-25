@@ -7,23 +7,29 @@
 //! offline `podman run` they cannot start themselves (src/podman.rs decides what is
 //! accepted; podman runs outside Filter, confined by its own namespaces and the checked
 //! mounts). Refuses any
-//! peer that is not the same user. Units it starts are remembered in
-//! `$XDG_STATE_HOME/filter/started` so they can be stopped later.
+//! peer that is not the same user.
+//!
+//! The units it starts are remembered in memory only, for `systemctl stop` and `kill`
+//! later: a file would be writable by the restricted processes the record is meant to
+//! constrain, unless every policy denied it. A restarted broker therefore controls only
+//! units under a `--prefix`. A unit name that already exists is refused, so a caller cannot
+//! have another unit recorded as its own by naming it; a service that fails to start is
+//! forgotten.
 //!
 //! A scope runs while the client waits; if the client disconnects first (its caller's
 //! timeout killed it), the broker kills the scope, as killing the real `systemd-run
 //! --scope` would have killed the command.
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio, exit};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use filter::broker::{check_ctl, check_run, loader_var, wrapped};
-use filter::podman::check_podman;
+use filter::broker::{check_ctl, check_run, client_env, loader_var, wrapped};
+use filter::podman::{check_podman, parse_images, resolve_image};
 use filter::wire::{Reply, receive, reply};
 use filter::{Policy, normalize};
 
@@ -35,7 +41,6 @@ struct Config {
     policy: String,
     filter: String,
     prefixes: Vec<String>,
-    state: PathBuf,
     started: Mutex<BTreeSet<String>>,
     count: AtomicU64,
 }
@@ -57,6 +62,9 @@ fn main() {
             "--socket" => socket = Some(v),
             "--policy" => policy = Some(v),
             "--filter" => filter = Some(v),
+            "--prefix" if v.is_empty() => {
+                fail("--prefix may not be empty: it would match every unit")
+            }
             "--prefix" => prefixes.push(v),
             _ => fail(format!("unknown option {a}")),
         }
@@ -66,24 +74,11 @@ fn main() {
         (Some(s), Some(p), Some(f)) => (s, p, f),
         _ => fail(usage),
     };
-    let state_home = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
-        });
-    let state = state_home.join("filter/started");
-    let _ = std::fs::create_dir_all(state.parent().unwrap());
-    let started = std::fs::read_to_string(&state)
-        .unwrap_or_default()
-        .lines()
-        .map(String::from)
-        .collect();
     let cfg = Arc::new(Config {
         policy,
         filter,
         prefixes,
-        state,
-        started: Mutex::new(started),
+        started: Mutex::new(BTreeSet::new()),
         count: AtomicU64::new(0),
     });
     // The socket's folder is kept: a policy names the folder, which outlives the socket a
@@ -124,11 +119,12 @@ fn serve(conn: UnixStream, cfg: &Config) {
     let Ok((req, [stdin, stdout, stderr])) = receive(&conn) else {
         return;
     };
-    let env: Vec<(String, String)> = req
-        .env
-        .into_iter()
-        .filter(|(k, _)| !loader_var(k))
-        .collect();
+    let env: Option<Vec<(String, String)>> = client_env(&req.tool).then(|| {
+        req.env
+            .into_iter()
+            .filter(|(k, _)| !loader_var(k))
+            .collect()
+    });
     let refused = |why: String| {
         let _ = reply(
             &conn,
@@ -139,6 +135,8 @@ fn serve(conn: UnixStream, cfg: &Config) {
         );
     };
     // What to stop when the caller disconnects first: a scope by name, a container by pid.
+    // `service` is a service unit to forget if systemd-run fails to start it.
+    let mut service = None;
     let (program, argv, unit, proxy_stop) = match req.tool.as_str() {
         "systemd-run" => {
             let fresh = format!(
@@ -149,7 +147,12 @@ fn serve(conn: UnixStream, cfg: &Config) {
             match check_run(&req.argv, &fresh) {
                 Ok(run) => {
                     let unit = run.unit.clone();
-                    remember(cfg, &unit);
+                    if let Err(why) = claim(cfg, &unit) {
+                        return refused(why);
+                    }
+                    if !run.scope {
+                        service = Some(unit.clone());
+                    }
                     (
                         SYSTEMD_RUN,
                         wrapped(&run, &cfg.filter, &cfg.policy),
@@ -162,15 +165,19 @@ fn serve(conn: UnixStream, cfg: &Config) {
         }
         "systemctl" => {
             let started = cfg.started.lock().unwrap().clone();
-            if let Err(why) = check_ctl(&req.argv, &started, &cfg.prefixes) {
-                return refused(why);
+            match check_ctl(&req.argv, &started, &cfg.prefixes) {
+                Ok(argv) => (SYSTEMCTL, argv, None, false),
+                Err(why) => return refused(why),
             }
-            (SYSTEMCTL, req.argv, None, false)
         }
         "podman" => {
             let checked = deny_lists(cfg)
                 .and_then(|(r, w)| check_podman(&req.argv, std::path::Path::new(&req.cwd), &r, &w));
-            match checked {
+            match checked.and_then(|c| {
+                let mut argv = c.argv;
+                argv[c.image] = resolve_image(&argv[c.image], &local_images()?)?;
+                Ok(argv)
+            }) {
                 Ok(argv) => (PODMAN, argv, None, true),
                 Err(why) => return refused(why),
             }
@@ -178,13 +185,14 @@ fn serve(conn: UnixStream, cfg: &Config) {
         other => return refused(format!("unknown tool {other}")),
     };
     let mut cmd = Command::new(program);
-    cmd.args(&argv)
-        .current_dir(&req.cwd)
-        .env_clear()
-        .envs(env.iter().cloned());
-    for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v); // the broker's, so the real tools find the user manager
+    cmd.args(&argv).current_dir(&req.cwd);
+    // Without the caller's environment a tool inherits the broker's (`client_env`).
+    if let Some(env) = &env {
+        cmd.env_clear().envs(env.iter().cloned());
+        for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v); // the broker's, so the real tools find the user manager
+            }
         }
     }
     cmd.stdin(Stdio::from(stdin))
@@ -220,6 +228,9 @@ fn serve(conn: UnixStream, cfg: &Config) {
         });
     }
     let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    if let Some(unit) = service.filter(|_| code != 0) {
+        cfg.started.lock().unwrap().remove(&unit);
+    }
     let _ = reply(
         &conn,
         &Reply {
@@ -227,6 +238,25 @@ fn serve(conn: UnixStream, cfg: &Config) {
             refused: None,
         },
     );
+}
+
+/// The images in local storage, as (ID, name) pairs (`parse_images`).
+fn local_images() -> Result<Vec<(String, String)>, String> {
+    let out = Command::new(PODMAN)
+        .args([
+            "images",
+            "--no-trunc",
+            "--format",
+            "{{.ID}} {{.Repository}}:{{.Tag}}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("{PODMAN}: {e}"))?;
+    if !out.status.success() {
+        return Err("podman could not list the local images".into());
+    }
+    Ok(parse_images(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// The policy's deny lists as the launcher applies them, read afresh for each request so
@@ -242,14 +272,32 @@ fn deny_lists(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     Ok((norm(&policy.deny_read), deny_write))
 }
 
-fn remember(cfg: &Config, unit: &str) {
+/// Record `unit` as the caller's, refusing a name systemd already knows: otherwise naming
+/// an existing unit (the broker's own, or any service) would make it stoppable through the
+/// broker even though `systemd-run` then fails.
+fn claim(cfg: &Config, unit: &str) -> Result<(), String> {
     let mut started = cfg.started.lock().unwrap();
-    if started.insert(unit.to_string())
-        && let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&cfg.state)
-    {
-        let _ = writeln!(f, "{unit}");
+    let state = Command::new(SYSTEMCTL)
+        .args([
+            "--user",
+            "show",
+            "--property=LoadState",
+            "--value",
+            "--",
+            unit,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("{SYSTEMCTL}: {e}"))?;
+    // Anything but a clear "not-found", a manager that cannot answer included, is refused.
+    let load = String::from_utf8_lossy(&state.stdout);
+    if !state.status.success() || load.trim() != "not-found" {
+        return Err(format!(
+            "unit {unit} already exists (LoadState {})",
+            load.trim()
+        ));
     }
+    started.insert(unit.to_string());
+    Ok(())
 }

@@ -12,6 +12,14 @@
 //! not hold or lie under a `deny_read` path, a writable one not a `deny_read` or
 //! `deny_write` path. The container therefore reads and writes less than its caller could,
 //! and reaches no network at all. Every option not listed is refused.
+//!
+//! The image is named to podman only by its ID. A reference such as `oci-archive:/path` or
+//! `tarball:x` names a transport, and podman copies from a transport even under
+//! `--pull=never` (measured: `containers-storage:NAME` ran podman's copy path). So the
+//! broker lists the local images and `resolve_image` matches the caller's reference against
+//! their names as plain text; podman never parses it. SELinux relabelling (`:z`, `:Z`) is
+//! refused: it rewrites the labels of the mounted files, which may be ones the policy
+//! write-denies.
 
 use std::path::{Path, PathBuf};
 
@@ -46,15 +54,7 @@ const VALUE_OPTS: &[&str] = &[
     "--log-driver",
 ];
 /// Bind-mount options a volume may carry; `ro` makes it read-only.
-const MOUNT_OPTS: &[&str] = &["ro", "rw", "z", "Z"];
-/// Image references that read from the host's files instead of local storage.
-const FILE_TRANSPORTS: &[&str] = &[
-    "oci:",
-    "oci-archive:",
-    "docker-archive:",
-    "dir:",
-    "docker-daemon:",
-];
+const MOUNT_OPTS: &[&str] = &["ro", "rw"];
 
 fn within(a: &Path, b: &Path) -> bool {
     a.starts_with(b)
@@ -108,14 +108,21 @@ fn check_volume(
     Ok(out)
 }
 
+/// A checked `podman run`: the arguments for the real podman, with the caller's image
+/// reference at `image`, to be replaced by its ID (`resolve_image`) before running.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub argv: Vec<String>,
+    pub image: usize,
+}
+
 /// Check a `podman` argument list run from `cwd`; the deny lists are normalized paths.
-/// Returns the arguments for the real podman.
 pub fn check_podman(
     argv: &[String],
     cwd: &Path,
     deny_read: &[PathBuf],
     deny_write: &[PathBuf],
-) -> Result<Vec<String>, String> {
+) -> Result<Checked, String> {
     let mut it = argv.iter();
     if it.next().map(String::as_str) != Some("run") {
         return Err("only podman run is accepted".into());
@@ -168,12 +175,67 @@ pub fn check_podman(
         return Err("--network=none is required".into());
     }
     let image = image.ok_or("no image")?;
-    if let Some(t) = FILE_TRANSPORTS.iter().find(|t| image.starts_with(*t)) {
-        return Err(format!("image transport {t} is not accepted"));
-    }
+    let at = out.len();
     out.push(image);
     out.extend(it.cloned());
-    Ok(out)
+    Ok(Checked {
+        argv: out,
+        image: at,
+    })
+}
+
+/// The local images as `podman images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}'`
+/// prints them: (ID without `sha256:`, name).
+pub fn parse_images(listing: &str) -> Vec<(String, String)> {
+    listing
+        .lines()
+        .filter_map(|l| {
+            let (id, name) = l.trim().split_once(' ')?;
+            Some((
+                id.trim_start_matches("sha256:").to_string(),
+                name.trim().to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// The ID of the one local image `reference` names, matched as text against `images`:
+/// an ID or a prefix of at least 12 hexadecimal digits, a full name, or a name's last
+/// components (`alpine:3` for `docker.io/library/alpine:3`), `:latest` when no tag is given.
+pub fn resolve_image(reference: &str, images: &[(String, String)]) -> Result<String, String> {
+    let hex = |s: &str| s.len() >= 12 && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut ids = std::collections::BTreeSet::new();
+    if hex(reference) {
+        ids.extend(
+            images
+                .iter()
+                .filter(|(id, _)| id.starts_with(reference))
+                .map(|(id, _)| id),
+        );
+    } else {
+        let last = reference.rsplit('/').next().unwrap_or(reference);
+        let tagged = if last.contains(':') {
+            reference.to_string()
+        } else {
+            format!("{reference}:latest")
+        };
+        let suffix = format!("/{tagged}");
+        ids.extend(
+            images
+                .iter()
+                .filter(|(_, name)| !name.contains("<none>"))
+                .filter(|(_, name)| *name == tagged || name.ends_with(&suffix))
+                .map(|(id, _)| id),
+        );
+    }
+    let mut it = ids.into_iter();
+    match (it.next(), it.next()) {
+        (Some(id), None) => Ok(id.clone()),
+        (None, _) => Err(format!("image {reference} is not on this machine")),
+        (Some(_), Some(_)) => Err(format!(
+            "image {reference} names more than one local image; use its ID"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +269,10 @@ mod tests {
     }
 
     fn check(d: &Dirs, s: &str) -> Result<Vec<String>, String> {
+        checked(d, s).map(|c| c.argv)
+    }
+
+    fn checked(d: &Dirs, s: &str) -> Result<Checked, String> {
         let s = s.replace("ROOT", &d.root.display().to_string());
         check_podman(
             &args(&s),
@@ -221,7 +287,7 @@ mod tests {
         let d = dirs("ok");
         let out = check(
             &d,
-            "run --rm --network=none --log-driver=none --volume ROOT/data:/k:ro,Z -w / img:1 /k/ace -g x",
+            "run --rm --network=none --log-driver=none --volume ROOT/data:/k:ro -w / img:1 /k/ace -g x",
         )
         .unwrap();
         let root = d.root.display();
@@ -229,7 +295,7 @@ mod tests {
             out,
             args(&format!(
                 "run --pull=never --rm --network=none --log-driver=none \
-                 --volume={root}/data:/k:ro,Z -w / img:1 /k/ace -g x"
+                 --volume={root}/data:/k:ro -w / img:1 /k/ace -g x"
             ))
         );
     }
@@ -252,7 +318,7 @@ mod tests {
     #[test]
     fn writable_mounts_outside_the_deny_lists_are_accepted() {
         let d = dirs("rw");
-        assert!(check(&d, "run --rm --network=none -v ROOT/data:/out:Z img").is_ok());
+        assert!(check(&d, "run --rm --network=none -v ROOT/data:/out:rw img").is_ok());
         assert!(check(&d, "run --rm --network=none -v ROOT/ro-only:/k:ro img").is_ok());
     }
 
@@ -310,8 +376,91 @@ mod tests {
         assert!(check(&d, "run --rm --network=none --pull=always img").is_err());
         let out = check(&d, "run --rm --network=none --pull=never img").unwrap();
         assert_eq!(out.iter().filter(|a| a.starts_with("--pull")).count(), 1);
-        assert!(check(&d, "run --rm --network=none oci-archive:/tmp/x.tar").is_err());
-        assert!(check(&d, "run --rm --network=none dir:/tmp/x").is_err());
+        let c = checked(&d, "run --rm --network=none -i img:1 sh -c x").unwrap();
+        assert_eq!(
+            c.argv[c.image], "img:1",
+            "the reference is marked for resolving"
+        );
+    }
+
+    #[test]
+    fn selinux_relabelling_is_refused() {
+        let d = dirs("relabel");
+        for o in ["z", "Z", "ro,Z", "ro,z", "rw,Z"] {
+            let r = check(
+                &d,
+                &format!("run --rm --network=none -v ROOT/data:/k:{o} img"),
+            );
+            assert!(r.is_err(), "{o}");
+        }
+    }
+
+    fn listing() -> Vec<(String, String)> {
+        parse_images(&format!(
+            "sha256:{a} docker.io/library/alpine:3\n\
+             sha256:{a} docker.io/library/alpine:latest\n\
+             sha256:{b} localhost/tool:1\n\
+             sha256:{c} localhost/other/tool:1\n\
+             sha256:{d} <none>:<none>\n\
+             sha256:{e} localhost/xalpine:3\n",
+            a = "a".repeat(64),
+            b = "b".repeat(64),
+            c = "c".repeat(64),
+            d = "d".repeat(64),
+            e = "e".repeat(64),
+        ))
+    }
+
+    #[test]
+    fn a_local_image_is_resolved_to_its_id() {
+        let l = listing();
+        let a = "a".repeat(64);
+        for r in [
+            "alpine",
+            "alpine:3",
+            "library/alpine:latest",
+            "docker.io/library/alpine:3",
+        ] {
+            assert_eq!(resolve_image(r, &l).unwrap(), a, "{r}");
+        }
+        assert_eq!(
+            resolve_image("xalpine:3", &l).unwrap(),
+            "e".repeat(64),
+            "a name that ends in another one's"
+        );
+        assert_eq!(
+            resolve_image(&"a".repeat(12), &l).unwrap(),
+            a,
+            "an ID prefix"
+        );
+        assert_eq!(
+            resolve_image("localhost/tool:1", &l).unwrap(),
+            "b".repeat(64)
+        );
+    }
+
+    #[test]
+    fn a_transport_or_a_missing_or_ambiguous_image_is_refused() {
+        let l = listing();
+        for r in [
+            "oci-archive:/tmp/x.tar",
+            "dir:/tmp/x",
+            "tarball:x",
+            "containers-storage:alpine",
+            "docker://alpine",
+            "sif:/x.sif",
+            "alpine:9",
+            "<none>",
+            "<none>:<none>",
+            "aaaaaaaaaaa", // 11 digits: too short to be an ID
+        ] {
+            assert!(resolve_image(r, &l).is_err(), "{r}");
+        }
+        assert!(
+            resolve_image("tool:1", &l)
+                .unwrap_err()
+                .contains("more than one")
+        );
     }
 
     #[test]

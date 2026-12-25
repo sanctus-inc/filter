@@ -153,15 +153,40 @@ disconnects before it ends is killed. Peers of another user are ignored. List th
 broker's socket in the policy's `unix`. It calls `/usr/bin/systemd-run` and
 `/usr/bin/systemctl`.
 
+The real tools run outside the policy, so the broker keeps the caller from making them run
+a program of its choosing:
+
+- Only `systemd-run` gets the caller's environment, which its command needs and which
+  reaches that command inside Filter. `systemctl` and `podman` get the broker's own:
+  variables such as `SYSTEMD_PAGER`, `CONTAINERS_CONF` or `PATH` name programs those
+  tools would start.
+- `systemctl` always runs with `--no-pager`. Given the caller's terminal, a pager takes
+  commands (`less` runs `!command`).
+- Unit names are limited to systemd's characters, so a name cannot be a pattern that
+  `systemctl stop` expands to other units. A pattern is accepted only after a `--prefix`,
+  where it cannot match outside it.
+- A `--unit` that names a unit systemd already knows is refused, so a caller cannot get
+  another unit recorded as its own. The record of started units is kept in memory, not in
+  a file a restricted process could write; a restarted broker controls only units under a
+  `--prefix`.
+
 Rootless containers cannot start inside the policy at all: Landlock needs `no_new_privs`,
 which stops `newuidmap` from using its file capability, and a Landlock domain may not
 change its mounts. Link `filter-client` as `podman` in the same shims directory and the
 broker runs `podman run` for the restricted process, outside the policy, in one shape
-only: `--rm` and `--network=none` required, `--pull=never` added (images must already be
-on the machine), and bind mounts checked against the policy. A read-only mount may not be,
-hold, or lie under a `deny_read` path; a writable one, also not a `deny_write` path, the
-policy file or the launcher. Every other option and every other podman command is
-refused, so a container reads and writes less than its caller could and has no network.
+only: `--rm` and `--network=none` required, `--pull=never` added, and bind mounts checked
+against the policy. A read-only mount may not be, hold, or lie under a `deny_read` path; a
+writable one, also not a `deny_write` path, the policy file or the launcher. SELinux
+relabelling (`:z`, `:Z`) is refused, since it changes the labels of the mounted files.
+Every other option and every other podman command is refused, so a container reads and
+writes less than its caller could and has no network.
+
+The image is passed to podman only as an ID. The broker lists the local images and matches
+the caller's reference against their names as text (a full name, its last components, or
+an ID prefix of at least 12 digits). A reference that names a transport (`oci-archive:`,
+`dir:`, `tarball:`, `containers-storage:` and the like) matches no local name and is
+refused before podman parses it: podman copies from a transport even under
+`--pull=never`.
 
     ln -s ~/.local/lib/filter/filter-client ~/.local/lib/filter/shims/podman
 
@@ -218,8 +243,19 @@ the UDP rights instead of going by the number. Linux 7.3 (ABI 11) restricts both
 - **A program that asks for MPTCP explicitly fails.** The socket filter refuses MPTCP
   sockets with `EPROTONOSUPPORT`; some programs (`curl --mptcp`) report an error instead of
   falling back to TCP.
+- **A podman mount source is checked before podman resolves it.** The broker resolves a
+  bind-mount source and checks it against the policy, then podman, outside the policy,
+  resolves the same path again when it mounts it. A restricted process that can write a
+  directory on that path can swap a component for a symbolic link in between, and podman
+  then mounts what the link points to, which may be a denied path. The planned fix is to
+  hold each checked source open and give podman the open file instead of the path, so
+  nothing is resolved twice; it has to be shown against a real podman before it ships.
 - **The broker's end-to-end tests do not run inside a restricted session**, which cannot
-  reach the user's systemd manager; run `cargo test` outside the policy to cover them.
+  reach the user's systemd manager or start podman; run them outside the policy with
+  `FILTER_REQUIRE_SYSTEMD=1 cargo test`, so a missing manager fails instead of skipping.
+  Some launch tests compare against the same action without the policy and skip when
+  that control fails, as it does inside a restricted session; `FILTER_REQUIRE_CONTROLS=1`
+  makes them fail instead.
 
 ## Tests
 
