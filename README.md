@@ -1,5 +1,8 @@
 # Filter
 
+[![CI](https://github.com/sanctus-inc/filter/actions/workflows/ci.yml/badge.svg)](https://github.com/sanctus-inc/filter/actions/workflows/ci.yml)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 Filter starts a program, typically a coding agent, inside a Landlock domain built from a
 deny list, so every command the agent runs is restricted by the Linux kernel while the
 operator's own shells, under the same Linux user, are not. The restriction covers every

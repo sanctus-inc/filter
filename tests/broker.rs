@@ -45,7 +45,17 @@ fn real_manager() -> bool {
     Command::new("/usr/bin/systemctl")
         .args(["--user", "is-system-running"])
         .output()
-        .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .is_ok_and(|o| {
+            matches!(
+                String::from_utf8_lossy(&o.stdout).trim(),
+                "running" | "degraded"
+            )
+        })
+}
+
+/// Whether this kernel enforces every part of a policy.
+fn full_kernel() -> bool {
+    filter::abi() >= filter::ABI_FULL && filter::net_supported() == filter::NET_ALL
 }
 
 fn setup(name: &str) -> Setup {
@@ -56,10 +66,15 @@ fn setup(name: &str) -> Setup {
     std::fs::write(dir.join("other"), "fine").unwrap();
     let sock = dir.join("broker.sock");
     let policy = dir.join("policy.toml");
+    let best_effort = if full_kernel() {
+        ""
+    } else {
+        "best_effort = true\n"
+    };
     std::fs::write(
         &policy,
         format!(
-            "deny_read = [{:?}]\nunix = [{:?}]\n",
+            "{best_effort}deny_read = [{:?}]\nunix = [{:?}]\n",
             dir.join("secret").display().to_string(),
             sock.display().to_string()
         ),
@@ -155,6 +170,10 @@ fn a_command_started_through_systemd_stays_inside_the_policy() {
 #[test]
 fn the_real_systemd_tools_are_out_of_reach_inside_the_policy() {
     if !user_manager() {
+        return;
+    }
+    if filter::abi() < filter::ABI_FULL {
+        eprintln!("skipped: this kernel cannot restrict Unix socket connections");
         return;
     }
     let s = setup("direct");

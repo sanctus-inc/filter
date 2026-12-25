@@ -10,6 +10,6 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - name: Landlock ABI of the runner
         run: python3 -c "import ctypes; print('Landlock ABI', ctypes.CDLL(None).syscall(444, None, 0, 1))"
-      # The broker's end-to-end tests need a user systemd manager, which hosted runners
-      # do not run; they report themselves skipped here.
+      # Tests requiring Landlock ABI 10, UDP port rules, or a user systemd manager
+      # report themselves skipped where the runner kernel or environment lacks them.
       - run: cargo test
