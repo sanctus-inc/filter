@@ -191,6 +191,33 @@ the UDP rights instead of going by the number. Linux 7.3 (ABI 11) restricts both
 - Code the agent writes that a person later runs outside the policy (a Git hook, a build
   script, a deploy).
 
+## Known issues
+
+- **Opening the ephemeral port range opens every local service in it.** A test suite that
+  starts servers on port 0 needs the range in `tcp_connect`, and Landlock cannot tell those
+  servers from the operator's own services that happen to listen on a port in the same
+  range (editors, other agents, desktop tools). The planned fix is a network namespace per
+  session: the session gets its own loopback, so its servers can use any port while the
+  host's loopback is out of reach, and outbound traffic is forwarded by a user-mode network
+  stack (such as `pasta`) with the port lists still applied.
+- **A service outside the policy can do what the policy refuses.** If a session can reach
+  a process that runs as the operator outside Filter, the process acts with the operator's
+  rights. Examples: a sync daemon's API that can share any folder, a local file server that
+  follows symbolic links the session can create in the folder it serves, an editor's or
+  another agent's local bridge whose access token is in a file the session can read. Leave
+  such a service's port out of the lists, run the service under Filter as well, or deny the
+  file that holds its token.
+- **Some token files cannot be denied.** Denying a path makes every directory above it
+  list-only (see "How a deny list becomes Landlock rules"). A token kept in a directory
+  whose files the session itself must create or replace, such as the agent's own
+  configuration directory, cannot be denied without breaking the agent. The network
+  namespace above removes the need where the token guards a loopback service.
+- **A program that asks for MPTCP explicitly fails.** The socket filter refuses MPTCP
+  sockets with `EPROTONOSUPPORT`; some programs (`curl --mptcp`) report an error instead of
+  falling back to TCP.
+- **The broker's end-to-end tests do not run inside a restricted session**, which cannot
+  reach the user's systemd manager; run `cargo test` outside the policy to cover them.
+
 ## Tests
 
 `cargo test`. `tests/launch.rs` runs commands through the built binary and checks each
